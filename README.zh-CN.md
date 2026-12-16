@@ -44,16 +44,22 @@ Windows 上 `go test -race` 需要 CGO 参数（Makefile 已自动处理）：
 
 ## DNS 服务器准备
 
-在 `10.0.0.72` 上以 root 执行 `scripts/bind-setup.sh`（默认 zone=`nms.ha.com`、
-key=`ha-dns-key.`，可传 `ZONE KEY_NAME` 覆盖）。它会创建专用 TSIG key 与
-`nms.ha.com` zone，`allow-update` 只授权给该 key。`nms.ha.com` 是独立 zone：
-直连 10.0.0.72 的客户端无需其他配置；若经其他递归服务器解析，需要在那边为
-`nms.ha.com` 加委派或 forward（脚本会打印记录）。
+`10.0.0.72` 上 BIND9 以 Docker Compose 运行在 `/opt/jingc/bind9`：
+`config/` 挂载到 `/etc/bind`，`zones/` 挂载到 `/var/lib/bind`，容器名
+`bind9`。在该机以 root 执行 `scripts/bind-setup.sh`（默认 zone=`nms.ha.com`、
+key=`ha-dns-key.`，可传 `ZONE KEY_NAME` 覆盖）。脚本会先备份 config/zones，
+创建专用 TSIG key 与 `nms.ha.com` zone（`allow-update` 只授权给该 key），
+在容器内用 `named-checkconf` / `named-checkzone` 校验，仅在确有改动时重启
+`bind9`。全程不碰 `harman.com` / `nms.harman.com`（归 InfoScale VCS 管）。
+
+`nms.ha.com` 是独立 zone：直连 10.0.0.72 的客户端无需其他配置；若经其他递归
+服务器解析，需要在那边为 `nms.ha.com` 加委派或 forward。
 
 把生成的 key 文件拷到每台 VM：
 
 ```bash
-sudo install -o root -g gslb -m 0640 ha-dns-key.key /etc/gslb/ha-dns-key.key
+scp root@10.0.0.72:/opt/jingc/bind9/config/ha-dns-key.key /tmp/
+sudo install -o root -g gslb -m 0640 /tmp/ha-dns-key.key /etc/gslb/ha-dns-key.key
 ```
 
 ## 每台 VM 安装

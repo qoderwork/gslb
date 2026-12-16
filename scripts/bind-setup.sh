@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# BIND setup for gslb on the authoritative server (10.0.0.72).
+# BIND setup for gslb on the DNS server 10.0.0.72.
+#
+# Target environment: BIND9 runs in Docker Compose at /opt/jingc/bind9:
+#   /opt/jingc/bind9/config -> /etc/bind      (named.conf + keys/includes)
+#   /opt/jingc/bind9/zones  -> /var/lib/bind  (master zone files)
+#   container name: bind9
 #
 # Usage: ./bind-setup.sh [ZONE] [KEY_NAME]
 #   defaults: ZONE=nms.ha.com   KEY_NAME=ha-dns-key.
 #
-# Run as root on the DNS server. Creates:
-#   - a dedicated TSIG key (default ha-dns-key.)
-#   - a master zone (default nms.ha.com) with allow-update limited to that key
-#
-# Re-running is safe: existing named.conf entries are left as-is.
-# It intentionally does NOT touch nms.harman.com (owned by InfoScale VCS).
+# Idempotent: re-running reuses the existing key secret and zone file.
+# It does NOT touch the harman.com zone or vcs-key (InfoScale VCS owns them).
 set -euo pipefail
 
 ZONE="${1:-nms.ha.com}"
@@ -22,47 +23,80 @@ esac
 KEY_BARE="${KEY_NAME%.}"
 MASTER="${MASTER:-10.0.0.72}"
 
-KEY_DIR="${KEY_DIR:-/etc/gslb/keys}"
-NAMED_CONF="${NAMED_CONF:-/etc/named.conf}"
-ZONE_DIR="${ZONE_DIR:-/var/named}"
-ZONE_FILE="${ZONE_DIR}/${ZONE}.zone"
-KEYFILE="${KEY_DIR}/${KEY_BARE}.key"
+BIND_DIR="${BIND_DIR:-/opt/jingc/bind9}"
+CONTAINER="${CONTAINER:-bind9}"
+CONF_DIR="${BIND_DIR}/config"   # -> /etc/bind
+ZONE_DIR="${BIND_DIR}/zones"    # -> /var/lib/bind
+KEYFILE="${CONF_DIR}/${KEY_BARE}.key"
+INCLUDE_FILE="${CONF_DIR}/${ZONE}.conf"
+LOCAL_CONF="${CONF_DIR}/named.conf.local"
+ZONE_FILE="${ZONE_DIR}/db.${ZONE}"
 
-echo "[1/5] Generate TSIG key ${KEY_NAME}"
-mkdir -p "${KEY_DIR}"
-if ! compgen -G "${KEY_DIR}/K${KEY_BARE}.+*.private" > /dev/null; then
-    (cd "${KEY_DIR}" && dnssec-keygen -a HMAC-SHA256 -b 256 -n HOST "${KEY_BARE}")
-fi
-PRIV=$(ls "${KEY_DIR}"/K"${KEY_BARE}".+*.private | head -1)
-# dnssec-keygen writes "Key: <base64>"; tolerate older "Secret:" and .key format.
-SECRET=$(awk '/^Key:/{print $2; exit}' "${PRIV}")
-if [ -z "${SECRET}" ]; then
-    SECRET=$(awk '/^Secret:/{print $2; exit}' "${PRIV}")
-fi
-if [ -z "${SECRET}" ]; then
-    PUB=$(ls "${KEY_DIR}"/K"${KEY_BARE}".+*.key | head -1)
-    SECRET=$(awk 'NF>0{print $NF; exit}' "${PUB}")
-fi
-if [ -z "${SECRET}" ]; then
-    echo "ERROR: cannot extract TSIG secret from ${PRIV}" >&2
+CHANGED=0
+mkdir -p "${CONF_DIR}" "${ZONE_DIR}"
+
+if [ ! -f "${CONF_DIR}/named.conf" ] && [ -z "${ALLOW_ANY_DIR:-}" ]; then
+    echo "ERROR: ${CONF_DIR}/named.conf not found (expected bind9 compose at ${BIND_DIR})" >&2
     exit 1
 fi
-cat > "${KEYFILE}" <<EOF
+
+# Backup once per run (config + zones are tiny).
+ts=$(date +%Y%m%d%H%M%S)
+cp -a "${CONF_DIR}" "${CONF_DIR}.bak.${ts}"
+cp -a "${ZONE_DIR}" "${ZONE_DIR}.bak.${ts}"
+echo "[backup] ${CONF_DIR}.bak.${ts}, ${ZONE_DIR}.bak.${ts}"
+
+echo "[1/5] TSIG key ${KEY_NAME}"
+SECRET=""
+if [ -f "${KEYFILE}" ]; then
+    SECRET=$(sed -n 's/^[[:space:]]*secret[[:space:]]*"\([^"]*\)".*/\1/p' "${KEYFILE}" | head -1)
+fi
+if [ -z "${SECRET}" ]; then
+    SECRET=$(openssl rand -base64 32)
+    cat > "${KEYFILE}" <<EOF
 key "${KEY_NAME}" {
     algorithm hmac-sha256;
     secret "${SECRET}";
 };
 EOF
-chmod 600 "${KEYFILE}"
-echo "  key file: ${KEYFILE}"
+    chmod 0644 "${KEYFILE}"
+    CHANGED=1
+    echo "  generated: ${KEYFILE}"
+else
+    echo "  reusing existing: ${KEYFILE}"
+fi
 
-echo "[2/5] Create zone file ${ZONE}"
-mkdir -p "${ZONE_DIR}"
+echo "[2/5] Zone include ${INCLUDE_FILE}"
+if [ ! -f "${INCLUDE_FILE}" ] || ! grep -qF "zone \"${ZONE}\"" "${INCLUDE_FILE}"; then
+    cat > "${INCLUDE_FILE}" <<EOF
+include "/etc/bind/${KEY_BARE}.key";
+
+zone "${ZONE}" IN {
+    type master;
+    file "/var/lib/bind/db.${ZONE}";
+    allow-update { key "${KEY_NAME}"; };
+    allow-query { any; };
+};
+EOF
+    chmod 0644 "${INCLUDE_FILE}"
+    CHANGED=1
+    echo "  written"
+else
+    echo "  already present"
+fi
+
+if ! grep -qF "include \"/etc/bind/${ZONE}.conf\";" "${LOCAL_CONF}"; then
+    printf '\ninclude "/etc/bind/%s.conf";\n' "${ZONE}" >> "${LOCAL_CONF}"
+    CHANGED=1
+    echo "  include appended to ${LOCAL_CONF}"
+fi
+
+echo "[3/5] Zone file ${ZONE_FILE}"
 if [ ! -f "${ZONE_FILE}" ]; then
-cat > "${ZONE_FILE}" <<EOF
+    cat > "${ZONE_FILE}" <<EOF
 \$TTL 300
 @       IN SOA  ns1.${ZONE}. admin.${ZONE}. (
-                2026121601 ; serial (bump on every manual edit)
+                2026121601 ; serial (bump on manual edits)
                 3600       ; refresh
                 900        ; retry
                 1209600    ; expire
@@ -70,49 +104,48 @@ cat > "${ZONE_FILE}" <<EOF
 @       IN NS   ns1.${ZONE}.
 ns1     IN A    ${MASTER}
 EOF
-    echo "  zone file created: ${ZONE_FILE}"
+    CHANGED=1
+    echo "  created"
 else
-    echo "  zone file already exists, kept: ${ZONE_FILE}"
+    echo "  already exists, kept"
 fi
-chown named:named "${ZONE_FILE}" 2>/dev/null || true
+UID_BIND=$(docker exec "${CONTAINER}" id -u bind 2>/dev/null || echo 100)
+GID_BIND=$(docker exec "${CONTAINER}" id -g bind 2>/dev/null || echo 101)
+chown "${UID_BIND}:${GID_BIND}" "${ZONE_FILE}"
+chmod 0644 "${ZONE_FILE}"
 
-echo "[3/5] Add zone + key to ${NAMED_CONF}"
-if ! grep -qF "key \"${KEY_NAME}\"" "${NAMED_CONF}"; then
-cat >> "${NAMED_CONF}" <<EOF
-
-// gslb: dedicated TSIG key for ${ZONE}
-key "${KEY_NAME}" {
-    algorithm hmac-sha256;
-    secret "${SECRET}";
-};
-EOF
-fi
-if ! grep -qF "zone \"${ZONE}\"" "${NAMED_CONF}"; then
-cat >> "${NAMED_CONF}" <<EOF
-zone "${ZONE}" IN {
-    type master;
-    file "${ZONE_FILE}";
-    allow-update { key "${KEY_NAME}"; };
-    allow-query { any; };
-};
-EOF
+echo "[4/5] Validate"
+docker exec "${CONTAINER}" named-checkconf /etc/bind/named.conf
+docker exec "${CONTAINER}" named-checkzone "${ZONE}" "/var/lib/bind/db.${ZONE}"
+if [ -f "${ZONE_DIR}/db.harman.com" ]; then
+    docker exec "${CONTAINER}" named-checkzone harman.com /var/lib/bind/db.harman.com
 fi
 
-echo "[4/5] Delegation note (manual, only if clients use another resolver)"
-echo "  ${ZONE} is an independent zone; ${MASTER} is its master."
-echo "  Clients querying ${MASTER} directly need nothing else."
-echo "  If an upstream DNS must resolve it, add there:"
-echo "    ${ZONE}.        IN NS  ns1.${ZONE}."
-echo "    ns1.${ZONE}.    IN A   ${MASTER}"
-echo "  (or point a forward/stub zone for ${ZONE} at ${MASTER}.)"
-
-echo "[5/5] Validate and reload"
-named-checkconf "${NAMED_CONF}"
-named-checkzone "${ZONE}" "${ZONE_FILE}"
-if command -v rndc >/dev/null 2>&1 && rndc status >/dev/null 2>&1; then
-    rndc reload
+if [ "${CHANGED}" = "1" ] || [ "${FORCE_RESTART:-0}" = "1" ]; then
+    echo "[5/5] Restart container ${CONTAINER}"
+    docker restart "${CONTAINER}" >/dev/null
+    for _ in $(seq 1 20); do
+        if dig @127.0.0.1 "${ZONE}" SOA +short 2>/dev/null | grep -q .; then break; fi
+        sleep 0.5
+    done
 else
-    systemctl reload named
+    echo "[5/5] No config change; no restart needed"
 fi
 
-echo "DONE. Copy ${KEYFILE} to each VM as /etc/gslb/${KEY_BARE}.key (0640 root:gslb)."
+if command -v dig >/dev/null 2>&1; then
+    echo "=== verify ${ZONE} ==="
+    dig @127.0.0.1 "${ZONE}" SOA +short
+    dig @127.0.0.1 "ns1.${ZONE}" A +short
+fi
+
+echo "DONE."
+echo "Key file for gslb agents (copy to /etc/gslb/${KEY_BARE}.key, 0640 root:gslb):"
+echo "  ${KEYFILE}"
+echo
+echo "Optional: seed shared config TXT (on this host, nsupdate):"
+echo "  nsupdate -k ${KEYFILE} <<'EOF'"
+echo "  server 127.0.0.1"
+echo "  update add _config.${ZONE}. 300 IN TXT \"backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B\""
+echo "  update add _config.${ZONE}. 300 IN TXT \"ttl=30 interval=2 fail=3 ok=2 probe=http:/healthz:8080\""
+echo "  send"
+echo "  EOF"

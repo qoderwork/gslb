@@ -43,17 +43,24 @@ On Windows, `go test -race` needs the CGO workaround (the Makefile applies it):
 
 ## DNS server preparation
 
-Run `scripts/bind-setup.sh` as root on `10.0.0.72` (defaults: zone
+On `10.0.0.72` BIND9 runs in Docker Compose at `/opt/jingc/bind9`:
+`config/` is mounted at `/etc/bind`, `zones/` at `/var/lib/bind`, container
+name `bind9`. Run `scripts/bind-setup.sh` as root there (defaults: zone
 `nms.ha.com`, key `ha-dns-key.`; override with `ZONE KEY_NAME` args). It
-creates a dedicated TSIG key and the `nms.ha.com` zone with `allow-update`
-limited to that key. `nms.ha.com` is an independent zone: clients querying
-10.0.0.72 directly need nothing else; other resolvers need a delegation or
-forward for `nms.ha.com` (the script prints the records).
+backs up config/zones, creates a dedicated TSIG key and the `nms.ha.com` zone
+with `allow-update` limited to that key, validates with `named-checkconf` /
+`named-checkzone` inside the container, and restarts `bind9` only when
+something changed. It never touches `harman.com` / `nms.harman.com`
+(InfoScale VCS owns them).
+
+`nms.ha.com` is an independent zone: clients querying 10.0.0.72 directly need
+nothing else; other resolvers need a delegation or forward for `nms.ha.com`.
 
 Copy the generated key file to each VM:
 
 ```bash
-sudo install -o root -g gslb -m 0640 ha-dns-key.key /etc/gslb/ha-dns-key.key
+scp root@10.0.0.72:/opt/jingc/bind9/config/ha-dns-key.key /tmp/
+sudo install -o root -g gslb -m 0640 /tmp/ha-dns-key.key /etc/gslb/ha-dns-key.key
 ```
 
 ## Install on each VM

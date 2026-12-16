@@ -231,7 +231,7 @@ func cmdConfigShow(args []string) error {
 		return err
 	}
 	ips, err := c.QueryA(ctx, cfg.DNS.ServiceName)
-	if err != nil {
+	if err != nil && !dnscli.IsNXDomain(err) {
 		return err
 	}
 	out := map[string]any{

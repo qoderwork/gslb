@@ -277,37 +277,25 @@ send
 
 **收益**：去掉对 `nsupdate`/`dig` 外部命令的依赖（虽现场已装 bind-utils），错误判断从解析命令行输出变成直接的 `Msg.Rcode`，CAS 失败判定更可靠；单二进制部署更干净。
 
-## 六、DNS 侧配置（独立 zone `nms.ha.com`，在 10.0.0.72 上实施）
+## 六、DNS 侧配置（独立 zone `nms.ha.com`，10.0.0.72 的 BIND9 容器）
 
-跑 `scripts/bind-setup.sh`（默认 zone=`nms.ha.com`、key=`ha-dns-key.`，可传 `ZONE KEY_NAME`）。等价的手工步骤：
+现场 BIND9 跑在 `/opt/jingc/bind9` 的 Docker Compose：`config/` → `/etc/bind`，`zones/` → `/var/lib/bind`，容器名 `bind9`，`named -u bind -g`。直接在该机以 root 跑 `scripts/bind-setup.sh`（默认 zone=`nms.ha.com`、key=`ha-dns-key.`，可传 `ZONE KEY_NAME`）：备份 `config/`、`zones/` → 生成 key → 写 include → 容器内 `named-checkconf`/`named-checkzone` 校验 → 仅在变更时 `docker restart bind9`。
 
-```conf
-# 生成专用 TSIG key（ha-dns-key.）
-dnssec-keygen -a HMAC-SHA256 -b 256 -n HOST ha-dns-key
+新增文件（`/opt/jingc/bind9/` 下）：
 
-# named.conf：独立 zone，allow-update 只授权给该 key
-key "ha-dns-key." {
-    algorithm hmac-sha256;
-    secret "<base64 secret>";
-};
-zone "nms.ha.com" IN {
-    type master;
-    file "/var/named/nms.ha.com.zone";
-    allow-update { key "ha-dns-key."; };
-    allow-query { any; };
-};
-```
+- `config/ha-dns-key.key`：独立 TSIG key（HMAC-SHA256，`ha-dns-key.`）
+- `config/nms.ha.com.conf`：`include` key + zone 块，`allow-update { key "ha-dns-key."; };`
+- `config/named.conf.local` 末尾追加 `include "/etc/bind/nms.ha.com.conf";`
+- `zones/db.nms.ha.com`：SOA / NS / `ns1.nms.ha.com. A 10.0.0.72`（owner `bind:bind`）
 
-zone 文件：`@ IN SOA ns1.nms.ha.com. admin.nms.ha.com. (...)`、`@ IN NS ns1.nms.ha.com.`、`ns1 IN A 10.0.0.72`。
-
-`nms.ha.com` 是独立 zone（不挂在 `harman.com` 下），不需要也不应在 `harman.com` 区加委派。客户端直连 10.0.0.72 即可解析；若经其他递归服务器解析，需要在那边为 `nms.ha.com` 加委派或 forward：
+`nms.ha.com` 是独立 zone（不挂在 `harman.com` 下），不需要也不应在 `harman.com` 区加委派；`harman.com` 的 `allow-update` 仍只授权给 `vcs-key`（InfoScale VCS）。客户端直连 10.0.0.72 即可解析；若经其他递归服务器解析，需要在那边为 `nms.ha.com` 加委派或 forward：
 
 ```conf
 nms.ha.com.          IN NS ns1.nms.ha.com.
 ns1.nms.ha.com.      IN A  10.0.0.72
 ```
 
-`nsupdate -k` 用的 key 文件（`/etc/gslb/ha-dns-key.key`）由 `Kha-dns-key.+*.private` 转换而成，三台 VM 各挂一份。
+`nsupdate -k` / gslb agent 用的 key 文件即 `config/ha-dns-key.key`（拷到每台 VM 的 `/etc/gslb/ha-dns-key.key`，0640 `root:gslb`）。
 
 ## 七、部署（systemd 原生服务，不进 NMS compose）
 

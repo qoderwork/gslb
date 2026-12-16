@@ -310,6 +310,15 @@ func (e *RcodeError) Error() string {
 	return fmt.Sprintf("dnscli: %s: DNS rcode %d (%s)", e.Name, e.Rcode, dns.RcodeToString[e.Rcode])
 }
 
+// IsNXDomain reports whether err is a DNS NXDOMAIN response.
+func IsNXDomain(err error) bool {
+	var re *RcodeError
+	if !errors.As(err, &re) {
+		return false
+	}
+	return re.Rcode == dns.RcodeNameError
+}
+
 // IsPreconditionFailure reports whether err is a CAS/prerequisite rejection
 // (YXRRSET / NXRRSET / YXDOMAIN / NXDOMAIN), i.e. "someone else changed it".
 func IsPreconditionFailure(err error) bool {

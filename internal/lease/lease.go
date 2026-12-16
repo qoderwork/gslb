@@ -125,8 +125,7 @@ func (m *Manager) Release(ctx context.Context) error {
 func (m *Manager) read(ctx context.Context) (*Lease, error) {
 	res, err := m.dns.QueryTXT(ctx, m.ownerTxt)
 	if err != nil {
-		var re *dnscli.RcodeError
-		if strings.Contains(err.Error(), "rcode 3") || (asRcode(err, &re) && re.Rcode == 3) {
+		if dnscli.IsNXDomain(err) {
 			return nil, nil // NXDOMAIN = no lease
 		}
 		return nil, fmt.Errorf("lease: read: %w", err)
