@@ -1,6 +1,6 @@
 # gslb - health-gated dynamic DNS updater (lightweight GSLB).
 # Local per-node configuration. Shared backend candidates live in DNS TXT
-# (_config.ha.harman.com), not here.
+# (_config.nms.ha.com), not here.
 
 service:
   user: gslb
@@ -13,12 +13,12 @@ service:
 
 dns:
   server: 10.0.0.72:53
-  zone: ha.harman.com.
-  service_name: svc.ha.harman.com.
+  zone: nms.ha.com.
+  service_name: svc.nms.ha.com.
   key_file: /etc/gslb/ha-dns-key.key
   key_name: ha-dns-key.
-  config_txt: _config.ha.harman.com.
-  owner_txt: _owner.ha.harman.com.
+  config_txt: _config.nms.ha.com.
+  owner_txt: _owner.nms.ha.com.
   record_ttl: 30
 
 lease:

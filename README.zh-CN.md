@@ -4,7 +4,7 @@
 （`192.168.1.x`）、B（`192.168.21.x`）两个站点的三台 NMS/nginx 节点，基于 DNS
 的健康门控全局负载均衡（DNS 调度层）。
 
-它让 `svc.ha.harman.com` 始终指向健康的后端。**不**碰 `nms.harman.com`
+它让 `svc.nms.ha.com` 始终指向健康的后端。**不**碰 `nms.harman.com`
 （归 InfoScale VCS 管），不做请求级负载均衡（那是 nginx 的事），也不依赖 Ceph。
 
 名字有意取得比 `dns-update` 更宽：同一套控制循环后续可以扩展为多域名、权重、
@@ -17,13 +17,13 @@
 
 ## 工作方式（单个周期）
 
-1. 从 DNS TXT `_config.ha.harman.com` 读共享后端配置
+1. 从 DNS TXT `_config.nms.ha.com` 读共享后端配置
    （`backends=IP@SITE,...`、TTL、探测阈值）。改一处，三节点生效。
 2. 并发探测**全部**候选（HTTP `/healthz` 或 TCP），带滞回与跨站点链路故障防护
    （远端站点整体不可达、而本站点健康时，按链路断处理而非服务全挂）。
-3. 用 RFC 2136 prerequisite CAS 抢占 / 续约 DNS TXT 租约 `_owner.ha.harman.com`。
+3. 用 RFC 2136 prerequisite CAS 抢占 / 续约 DNS TXT 租约 `_owner.nms.ha.com`。
    只有租约持有者继续后续步骤。
-4. 把 `svc.ha.harman.com` 的 A RRset 对齐到健康 IP：一个 UPDATE 内 `delete + add`，
+4. 把 `svc.nms.ha.com` 的 A RRset 对齐到健康 IP：一个 UPDATE 内 `delete + add`，
    并附带租约文本的 prerequisite。幂等：集合不变不写。写完回读校验。
 
 ## 构建
@@ -44,9 +44,11 @@ Windows 上 `go test -race` 需要 CGO 参数（Makefile 已自动处理）：
 
 ## DNS 服务器准备
 
-在 `10.0.0.72` 上以 root 执行 `scripts/bind-setup.sh`。它会创建专用 TSIG key 与
-`ha.harman.com` 子区，`allow-update` 只授权给该 key——没有修改 `harman.com`
-本身的权限。`harman.com` 的 `ha` 委派需手工添加（脚本会打印具体记录）。
+在 `10.0.0.72` 上以 root 执行 `scripts/bind-setup.sh`（默认 zone=`nms.ha.com`、
+key=`ha-dns-key.`，可传 `ZONE KEY_NAME` 覆盖）。它会创建专用 TSIG key 与
+`nms.ha.com` zone，`allow-update` 只授权给该 key。`nms.ha.com` 是独立 zone：
+直连 10.0.0.72 的客户端无需其他配置；若经其他递归服务器解析，需要在那边为
+`nms.ha.com` 加委派或 forward（脚本会打印记录）。
 
 把生成的 key 文件拷到每台 VM：
 

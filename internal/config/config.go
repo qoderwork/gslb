@@ -47,12 +47,12 @@ type ServiceConfig struct {
 // DNSConfig describes the shared authoritative server and zone we write to.
 type DNSConfig struct {
 	Server      string `yaml:"server"`       // host:port, e.g. 10.0.0.72:53
-	Zone        string `yaml:"zone"`         // ha.harman.com.
-	ServiceName string `yaml:"service_name"` // svc.ha.harman.com.
+	Zone        string `yaml:"zone"`         // nms.ha.com.
+	ServiceName string `yaml:"service_name"` // svc.nms.ha.com.
 	KeyFile     string `yaml:"key_file"`     // BIND-format key file, base64 secret
 	KeyName     string `yaml:"key_name"`     // TSIG key name, trailing dot
-	ConfigTxt   string `yaml:"config_txt"`   // _config.ha.harman.com.
-	OwnerTxt    string `yaml:"owner_txt"`    // _owner.ha.harman.com.
+	ConfigTxt   string `yaml:"config_txt"`   // _config.nms.ha.com.
+	OwnerTxt    string `yaml:"owner_txt"`    // _owner.nms.ha.com.
 	RecordTTL   uint32 `yaml:"record_ttl"`   // A-record TTL in seconds
 }
 
@@ -91,12 +91,12 @@ func Default() *Config {
 		},
 		DNS: DNSConfig{
 			Server:      "10.0.0.72:53",
-			Zone:        "ha.harman.com.",
-			ServiceName: "svc.ha.harman.com.",
+			Zone:        "nms.ha.com.",
+			ServiceName: "svc.nms.ha.com.",
 			KeyFile:     "/etc/gslb/ha-dns-key.key",
 			KeyName:     "ha-dns-key.",
-			ConfigTxt:   "_config.ha.harman.com.",
-			OwnerTxt:    "_owner.ha.harman.com.",
+			ConfigTxt:   "_config.nms.ha.com.",
+			OwnerTxt:    "_owner.nms.ha.com.",
 			RecordTTL:   30,
 		},
 		Lease: LeaseConfig{

@@ -74,12 +74,12 @@ func TestApplyBuildsCorrectUpdateMessage(t *testing.T) {
 	}
 
 	u := Update{
-		Zone:    "ha.harman.com.",
-		Prereqs: []string{`_owner.ha.harman.com. 30 IN TXT "192.168.21.88 1765700100 43"`},
-		Deletes: []string{"svc.ha.harman.com. 0 IN A 0.0.0.0"},
+		Zone:    "nms.ha.com.",
+		Prereqs: []string{`_owner.nms.ha.com. 30 IN TXT "192.168.21.88 1765700100 43"`},
+		Deletes: []string{"svc.nms.ha.com. 0 IN A 0.0.0.0"},
 		Adds: []string{
-			"svc.ha.harman.com. 30 IN A 192.168.21.88",
-			"svc.ha.harman.com. 30 IN A 192.168.1.88",
+			"svc.nms.ha.com. 30 IN A 192.168.21.88",
+			"svc.nms.ha.com. 30 IN A 192.168.1.88",
 		},
 	}
 

@@ -32,7 +32,7 @@ func TestParseRejectsBadValues(t *testing.T) {
 		want string
 	}{
 		{"bad server", "site: A\nnode_ip: 192.168.1.88\ndns:\n  server: noport\n", "dns.server"},
-		{"no trailing dot", "site: A\nnode_ip: 192.168.1.88\ndns:\n  zone: ha.harman.com\n", "trailing dot"},
+		{"no trailing dot", "site: A\nnode_ip: 192.168.1.88\ndns:\n  zone: nms.ha.com\n", "trailing dot"},
 		{"zero ttl", "site: A\nnode_ip: 192.168.1.88\ndns:\n  record_ttl: 0\n", "record_ttl"},
 		{"bad mode", "site: A\nnode_ip: 192.168.1.88\nprobe:\n  mode: ping\n", "probe.mode"},
 		{"bad node ip", "site: A\nnode_ip: not-an-ip\n", "node_ip"},

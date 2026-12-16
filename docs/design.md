@@ -171,17 +171,17 @@ A 记录本来就是最终一致的，TTL 30s 的切换窗口对 DNS 场景足�
 
 ### 5.1 配置（存于 DNS TXT）
 
-域名规划：新建子区 `ha.harman.com`（从 `harman.com` delegation），服务域名 `svc.ha.harman.com`，配置与租约同区。
+域名规划：独立 zone `nms.ha.com`（不挂在 `harman.com` 下），服务域名 `svc.nms.ha.com`，配置与租约同区。
 
 ```
-_config.ha.harman.com  TXT  "backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B"
+_config.nms.ha.com  TXT  "backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B"
                        TXT  "ttl=30 interval=2 fail=3 ok=2 probe=http:/healthz:8080"
 ```
 
 每个候选带站点标记（`@A` / `@B`），供就近性分组和「链路 down 误判」判定使用；未标注时按 IP 网段自动推断（`192.168.1.x` → A，`192.168.21.x` → B）。
 
 - 改配置 = 一次 nsupdate，`gslb --set-config` 子命令完成，不用登录三台机器
-- 每轮 `dig @10.0.0.72 +norecurse +short _config.ha.harman.com TXT` 读取，下一轮自动生效
+- 每轮 `dig @10.0.0.72 +norecurse +short _config.nms.ha.com TXT` 读取，下一轮自动生效
 
 ### 5.2 健康检查
 
@@ -197,14 +197,14 @@ _config.ha.harman.com  TXT  "backends=192.168.1.88@A,192.168.21.88@B,192.168.21.
 
 ```
 # 抢锁
-prereq nxrrset _owner.ha.harman.com TXT
-update add _owner.ha.harman.com 30 TXT "192.168.21.88 1765700000 42"
+prereq nxrrset _owner.nms.ha.com TXT
+update add _owner.nms.ha.com 30 TXT "192.168.21.88 1765700000 42"
 send
 
 # 续约（prereq 匹配旧值）
-prereq yxrrset _owner.ha.harman.com TXT "192.168.21.88 1765700000 42"
-update delete _owner.ha.harman.com TXT
-update add _owner.ha.harman.com 30 TXT "192.168.21.88 1765700100 43"
+prereq yxrrset _owner.nms.ha.com TXT "192.168.21.88 1765700000 42"
+update delete _owner.nms.ha.com TXT
+update add _owner.nms.ha.com 30 TXT "192.168.21.88 1765700100 43"
 send
 ```
 
@@ -219,17 +219,17 @@ send
 
 ```
 server 10.0.0.72
-prereq yxrrset _owner.ha.harman.com TXT "192.168.21.88 1765700100 43"
-update delete svc.ha.harman.com. A
-update add svc.ha.harman.com. 30 IN A 192.168.21.88
-update add svc.ha.harman.com. 30 IN A 192.168.21.99
-update add svc.ha.harman.com. 30 IN A 192.168.1.88
+prereq yxrrset _owner.nms.ha.com TXT "192.168.21.88 1765700100 43"
+update delete svc.nms.ha.com. A
+update add svc.nms.ha.com. 30 IN A 192.168.21.88
+update add svc.nms.ha.com. 30 IN A 192.168.21.99
+update add svc.nms.ha.com. 30 IN A 192.168.1.88
 send
 ```
 
 `prereq yxrrset` 的值必须是**当前持有的那份租约文本**（ leader 每 10s 续约会更新代次/时间戳，写 A 时用最新的那份）。前置条件不满足时整个 UPDATE 被拒，说明本节点已不是 owner → 立即退出本轮写入、重新参与下一轮抢锁。
 
-写完 `dig @10.0.0.72 +norecurse svc.ha.harman.com A` 回读校验，集合不一致就重试并告警。换 leader 后新 leader 立即全量重算并覆盖，收敛掉多 leader 探测时点不同带来的决策漂移。
+写完 `dig @10.0.0.72 +norecurse svc.nms.ha.com A` 回读校验，集合不一致就重试并告警。换 leader 后新 leader 立即全量重算并覆盖，收敛掉多 leader 探测时点不同带来的决策漂移。
 
 ### 5.5 边界策略
 
@@ -277,29 +277,37 @@ send
 
 **收益**：去掉对 `nsupdate`/`dig` 外部命令的依赖（虽现场已装 bind-utils），错误判断从解析命令行输出变成直接的 `Msg.Rcode`，CAS 失败判定更可靠；单二进制部署更干净。
 
-## 六、DNS 侧配置（BIND 示例，需在 10.0.0.72 上实施）
+## 六、DNS 侧配置（独立 zone `nms.ha.com`，在 10.0.0.72 上实施）
+
+跑 `scripts/bind-setup.sh`（默认 zone=`nms.ha.com`、key=`ha-dns-key.`，可传 `ZONE KEY_NAME`）。等价的手工步骤：
 
 ```conf
-# 生成独立 TSIG key
+# 生成专用 TSIG key（ha-dns-key.）
 dnssec-keygen -a HMAC-SHA256 -b 256 -n HOST ha-dns-key
 
-# named.conf：新建子区，独立授权
-zone "ha.harman.com" IN {
+# named.conf：独立 zone，allow-update 只授权给该 key
+key "ha-dns-key." {
+    algorithm hmac-sha256;
+    secret "<base64 secret>";
+};
+zone "nms.ha.com" IN {
     type master;
-    file "/var/named/ha.harman.com.zone";
-    allow-update { key "ha-dns-key"; };
+    file "/var/named/nms.ha.com.zone";
+    allow-update { key "ha-dns-key."; };
     allow-query { any; };
 };
 ```
 
-`harman.com` 区加 delegation：
+zone 文件：`@ IN SOA ns1.nms.ha.com. admin.nms.ha.com. (...)`、`@ IN NS ns1.nms.ha.com.`、`ns1 IN A 10.0.0.72`。
+
+`nms.ha.com` 是独立 zone（不挂在 `harman.com` 下），不需要也不应在 `harman.com` 区加委派。客户端直连 10.0.0.72 即可解析；若经其他递归服务器解析，需要在那边为 `nms.ha.com` 加委派或 forward：
 
 ```conf
-ha.harman.com.          IN NS ns1.ha.harman.com.
-ns1.ha.harman.com.      IN A  10.0.0.72
+nms.ha.com.          IN NS ns1.nms.ha.com.
+ns1.nms.ha.com.      IN A  10.0.0.72
 ```
 
-`nsupdate -k` 用的 key 文件由 `Kha-dns-key.+*.private` 转换而成，三台 VM 各挂一份。
+`nsupdate -k` 用的 key 文件（`/etc/gslb/ha-dns-key.key`）由 `Kha-dns-key.+*.private` 转换而成，三台 VM 各挂一份。
 
 ## 七、部署（systemd 原生服务，不进 NMS compose）
 
@@ -332,7 +340,7 @@ sudo ./gslb uninstall [--purge]
 
 ```ini
 [Unit]
-Description=DNS Failover Agent for ha.harman.com
+Description=DNS Failover Agent for nms.ha.com
 After=network-online.target
 Wants=network-online.target
 
@@ -381,11 +389,11 @@ service:
 
 dns:
   server: 10.0.0.72
-  zone: ha.harman.com
-  service_name: svc.ha.harman.com
+  zone: nms.ha.com
+  service_name: svc.nms.ha.com
   key_file: /etc/gslb/ha-dns-key.key
-  config_txt: _config.ha.harman.com
-  owner_txt: _owner.ha.harman.com
+  config_txt: _config.nms.ha.com
+  owner_txt: _owner.nms.ha.com
 
 probe:
   interval: 2s
@@ -429,7 +437,7 @@ sudo /usr/local/bin/gslb config-show  # 读当前 TXT 配置和 A 记录
 
 ## 九、待确认项
 
-1. 新 zone `ha.harman.com` + 独立 TSIG key 能否在 10.0.0.72 上配置？需要我出完整 BIND 改动清单吗？
+1. 新 zone `nms.ha.com` + 独立 TSIG key 在 10.0.0.72 上配置（`scripts/bind-setup.sh`，待现场执行）；客户端解析可达性（直连 / 委派 / forward）按现场确认。
 2. 健康检查端点：nginx 有现成的 `/healthz` 吗？没有就用 TCP 端口探测。
 3. 配置入口用 `gslb --set-config`，还是对接你们现有配置中心？
 4. 后端 IP 固定吗？固定就写 TXT；若会动态变化，需补充发现机制。

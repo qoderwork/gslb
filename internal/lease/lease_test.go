@@ -44,14 +44,14 @@ func TestExpired(t *testing.T) {
 }
 
 func TestPrereqNotExist(t *testing.T) {
-	s := dnscli.PrereqNotExist("_owner.ha.harman.com")
-	if s != "!nonexist:_owner.ha.harman.com." {
+	s := dnscli.PrereqNotExist("_owner.nms.ha.com")
+	if s != "!nonexist:_owner.nms.ha.com." {
 		t.Errorf("token=%q", s)
 	}
 }
 
 func TestManagerHeldEmptyInitially(t *testing.T) {
-	m := New(nil, "ha.harman.com.", "_owner.ha.harman.com.", "192.168.1.88",
+	m := New(nil, "nms.ha.com.", "_owner.nms.ha.com.", "192.168.1.88",
 		30*time.Second, 10*time.Second, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if m.Held() != "" {
 		t.Errorf("Held should be empty, got %q", m.Held())

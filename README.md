@@ -6,7 +6,7 @@
 global server load balancing (the DNS scheduling layer) for the three
 NMS/nginx nodes across sites A (`192.168.1.x`) and B (`192.168.21.x`).
 
-It keeps `svc.ha.harman.com` pointing at the healthy backends. It does **not**
+It keeps `svc.nms.ha.com` pointing at the healthy backends. It does **not**
 touch `nms.harman.com` (owned by InfoScale VCS), does not do request-level
 load balancing (that is nginx's job), and does not depend on Ceph.
 
@@ -19,15 +19,15 @@ comparison with Raft/etcd (including why no cluster is needed here).
 
 ## How it works (one cycle)
 
-1. Read shared backend config from DNS TXT `_config.ha.harman.com`
+1. Read shared backend config from DNS TXT `_config.nms.ha.com`
    (`backends=IP@SITE,...`, TTL, probe thresholds). One edit reaches all nodes.
 2. Probe **all** candidates concurrently (HTTP `/healthz` or TCP), with
    hysteresis and a cross-site link-failure guard (a whole remote site being
    unreachable while the local site is healthy is treated as a link cut, not
    a service outage).
-3. Try to acquire/renew a DNS TXT lease `_owner.ha.harman.com` using an RFC 2136
+3. Try to acquire/renew a DNS TXT lease `_owner.nms.ha.com` using an RFC 2136
    prerequisite CAS. Only the lease holder proceeds.
-4. Reconcile `svc.ha.harman.com` A RRset to the healthy IPs: `delete + add` in
+4. Reconcile `svc.nms.ha.com` A RRset to the healthy IPs: `delete + add` in
    one UPDATE, itself guarded by a prerequisite on the lease text. Idempotent:
    no write when the set is unchanged. Read-back verifies the result.
 
@@ -43,10 +43,12 @@ On Windows, `go test -race` needs the CGO workaround (the Makefile applies it):
 
 ## DNS server preparation
 
-Run `scripts/bind-setup.sh` as root on `10.0.0.72`. It creates a dedicated
-TSIG key and the `ha.harman.com` child zone with `allow-update` limited to
-that key — no permission to change `harman.com` itself. Delegate `ha` from
-`harman.com` manually (the script prints the exact records).
+Run `scripts/bind-setup.sh` as root on `10.0.0.72` (defaults: zone
+`nms.ha.com`, key `ha-dns-key.`; override with `ZONE KEY_NAME` args). It
+creates a dedicated TSIG key and the `nms.ha.com` zone with `allow-update`
+limited to that key. `nms.ha.com` is an independent zone: clients querying
+10.0.0.72 directly need nothing else; other resolvers need a delegation or
+forward for `nms.ha.com` (the script prints the records).
 
 Copy the generated key file to each VM:
 

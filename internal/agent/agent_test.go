@@ -33,7 +33,7 @@ func testConfig(serverAddr string) *config.Config {
 // authoritative DNS server: shared config -> probe -> lease CAS -> A write.
 func TestCycleEndToEnd(t *testing.T) {
 	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
-	srv.SeedTXT("_config.ha.harman.com.",
+	srv.SeedTXT("_config.nms.ha.com.",
 		"backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B")
 
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
@@ -55,7 +55,7 @@ func TestCycleEndToEnd(t *testing.T) {
 	if got := srv.UpdateCount(); got == 0 {
 		t.Error("no UPDATE was applied")
 	}
-	ips, err := cli.QueryA(context.Background(), "svc.ha.harman.com.")
+	ips, err := cli.QueryA(context.Background(), "svc.nms.ha.com.")
 	if err != nil {
 		t.Fatalf("QueryA: %v", err)
 	}
@@ -80,7 +80,7 @@ func TestCycleEndToEnd(t *testing.T) {
 // lease: only one owns it and writes A.
 func TestSingleWriterAcrossNodes(t *testing.T) {
 	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
-	srv.SeedTXT("_config.ha.harman.com.", "backends=192.168.1.88@A,192.168.21.88@B")
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A,192.168.21.88@B")
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +104,7 @@ func TestSingleWriterAcrossNodes(t *testing.T) {
 	_ = a1.Cycle(context.Background())
 	_ = a2.Cycle(context.Background())
 
-	owner, err := cli.QueryTXT(context.Background(), "_owner.ha.harman.com.")
+	owner, err := cli.QueryTXT(context.Background(), "_owner.nms.ha.com.")
 	if err != nil {
 		t.Fatalf("owner TXT: %v", err)
 	}
