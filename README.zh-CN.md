@@ -1,0 +1,92 @@
+# gslb
+
+**gslb** 即 **Global Server Load Balancing**（全局服务器负载均衡）：面向跨 A
+（`192.168.1.x`）、B（`192.168.21.x`）两个站点的三台 NMS/nginx 节点，基于 DNS
+的健康门控全局负载均衡（DNS 调度层）。
+
+它让 `svc.ha.harman.com` 始终指向健康的后端。**不**碰 `nms.harman.com`
+（归 InfoScale VCS 管），不做请求级负载均衡（那是 nginx 的事），也不依赖 Ceph。
+
+名字有意取得比 `dns-update` 更宽：同一套控制循环后续可以扩展为多域名、权重、
+就近解析 / DNS view 等 GSLB 能力，而不需要再改程序名。
+
+完整设计、取舍以及与 Raft/etcd 的对比（包括为什么这里不需要集群）见
+[docs/design.md](docs/design.md)。
+
+[English](README.md)
+
+## 工作方式（单个周期）
+
+1. 从 DNS TXT `_config.ha.harman.com` 读共享后端配置
+   （`backends=IP@SITE,...`、TTL、探测阈值）。改一处，三节点生效。
+2. 并发探测**全部**候选（HTTP `/healthz` 或 TCP），带滞回与跨站点链路故障防护
+   （远端站点整体不可达、而本站点健康时，按链路断处理而非服务全挂）。
+3. 用 RFC 2136 prerequisite CAS 抢占 / 续约 DNS TXT 租约 `_owner.ha.harman.com`。
+   只有租约持有者继续后续步骤。
+4. 把 `svc.ha.harman.com` 的 A RRset 对齐到健康 IP：一个 UPDATE 内 `delete + add`，
+   并附带租约文本的 prerequisite。幂等：集合不变不写。写完回读校验。
+
+## 构建
+
+```bash
+make build          # 产物 -> bin/gslb
+make ci             # fmt + vet + tidy + lint + race 测试 + build
+```
+
+Windows 上 `go test -race` 需要 CGO 参数（Makefile 已自动处理）：
+`CGO_CFLAGS="-O2 -g" CGO_LDFLAGS="-lsynchronization"`。
+
+> 排查提示：若反复并发跑测试时报 `An operation on a socket could not be
+> performed because the system lacked sufficient buffer space...`，是 Windows
+> 临时端口 / TIME_WAIT 的短暂耗尽（不是程序漏洞），等 1~2 分钟或用
+> `go test -p 1 ./...` 串行跑即可；探测用 `http.Client` 已使用独立 Transport，
+> 测试结束会主动关闭空闲连接。
+
+## DNS 服务器准备
+
+在 `10.0.0.72` 上以 root 执行 `scripts/bind-setup.sh`。它会创建专用 TSIG key 与
+`ha.harman.com` 子区，`allow-update` 只授权给该 key——没有修改 `harman.com`
+本身的权限。`harman.com` 的 `ha` 委派需手工添加（脚本会打印具体记录）。
+
+把生成的 key 文件拷到每台 VM：
+
+```bash
+sudo install -o root -g gslb -m 0640 ha-dns-key.key /etc/gslb/ha-dns-key.key
+```
+
+## 每台 VM 安装
+
+```bash
+sudo ./gslb install --config ./gslb.yaml --source-dir ./dist --create-user
+sudo systemctl status gslb
+journalctl -u gslb -f
+```
+
+守护进程以 `gslb` 用户由 systemd 运行（不在 NMS compose 栈内），因此 NMS
+容器重启不会停掉 DNS 故障切换。`install` 会保留已有的 `/etc/gslb/gslb.yaml`
+（另写 `.new` 模板），任一步失败自动回滚。
+
+在 `gslb.yaml` 中按节点设置 `site` / `node_ip`（A：`192.168.1.88`，
+B：`192.168.21.88`、`192.168.21.99`）。
+
+## 运维命令
+
+```bash
+gslb validate-config --config /etc/gslb/gslb.yaml
+gslb check                        # DNS / key / 共享配置自检
+gslb config-show                  # 查看当前共享配置 + A 集合
+gslb set-config --backends '192.168.1.88@A,192.168.21.88@B,192.168.21.99@B' \
+                  --ttl 30 --interval 2 --fail 3 --ok 2 --probe http:/healthz:8080
+gslb once --json                  # 跑一个决策周期（调试用）
+gslb uninstall [--purge]
+```
+
+## 设计要点
+
+- **不组集群**：租约选主，无 etcd / Raft / memberlist。租约的代价与 1+2
+  跨站点集群的 quorum 陷阱见 docs/design.md §4.3–4.4。
+- **DNS 库**：`codeberg.org/miekg/dns` v2（已验证 UPDATE + TSIG + prerequisite
+  CAS）。与 v1 的 API 差异见 docs/design.md §5.7。
+- **防脑裂**：两道锁——租约抢占 CAS（§5.3）+ 每次写 A 的租约 prerequisite
+  （§5.4）。`TestStaleLeaderCannotOverwrite` 证明老 leader 无法覆盖继任者写入的记录。
+- **全后端 down**：A RRset 保留最后已知集合，永不删除。

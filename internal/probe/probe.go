@@ -74,8 +74,17 @@ func New(localSite string, failN, okN int, timeout time.Duration, log *slog.Logg
 		timeout = time.Second
 	}
 	return &Checker{
-		streak:    make(map[string]*streak),
-		client:    &http.Client{Timeout: timeout},
+		streak: make(map[string]*streak),
+		// Dedicated transport (not http.DefaultTransport): bounds idle sockets
+		// held per agent and lets tests close idle connections deterministically.
+		client: &http.Client{
+			Timeout: timeout,
+			Transport: &http.Transport{
+				MaxIdleConns:        16,
+				MaxIdleConnsPerHost: 2,
+				IdleConnTimeout:     30 * time.Second,
+			},
+		},
 		localSite: strings.ToUpper(localSite),
 		failN:     failN,
 		okN:       okN,

@@ -1,5 +1,7 @@
 # gslb
 
+[English](README.md) | [简体中文](README.zh-CN.md)
+
 **gslb** stands for **Global Server Load Balancing** — health-gated, DNS-based
 global server load balancing (the DNS scheduling layer) for the three
 NMS/nginx nodes across sites A (`192.168.1.x`) and B (`192.168.21.x`).

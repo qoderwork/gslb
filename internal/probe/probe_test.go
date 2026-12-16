@@ -29,6 +29,7 @@ func TestHysteresisDownAndRecover(t *testing.T) {
 	port, _ := strconv.Atoi(portStr)
 
 	c := New("A", 2, 2, 2*time.Second, quietLog())
+	t.Cleanup(c.client.CloseIdleConnections)
 	eps := []updater.Candidate{{IP: "127.0.0.1", Site: "A"}}
 	run := func() Result { return c.Check(context.Background(), eps, port, "http", "/") }
 
