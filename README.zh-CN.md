@@ -98,3 +98,6 @@ gslb uninstall [--purge]
 - **防脑裂**：两道锁——租约抢占 CAS（§5.3）+ 每次写 A 的租约 prerequisite
   （§5.4）。`TestStaleLeaderCannotOverwrite` 证明老 leader 无法覆盖继任者写入的记录。
 - **全后端 down**：A RRset 保留最后已知集合，永不删除。
+- **传输**：经典 DNS over UDP；单次查询 / UPDATE 在超时预算内最多尝试 3 次
+  （对齐 `nsupdate` 默认 UDP 重试思路），丢一个包不会让本轮失败。服务器返回的
+  RCODE 或 TSIG 校验错误不重试，立即返回。

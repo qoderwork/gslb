@@ -101,3 +101,7 @@ gslb uninstall [--purge]
   every A write (§5.4). `TestStaleLeaderCannotOverwrite` proves a stale leader
   cannot overwrite the successor's record.
 - **All-backends-down**: the A RRset is left as-is (last known good), never deleted.
+- **Transport**: classic DNS over UDP. Each query/UPDATE makes up to 3 attempts
+  inside its timeout budget (same idea as `nsupdate`'s default UDP retry), so
+  one lost datagram does not fail a cycle. Server RCODEs and TSIG failures are
+  returned immediately, never retried.

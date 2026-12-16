@@ -25,10 +25,12 @@ type TestServer struct {
 	Addr   string
 	secret []byte
 
-	mu      sync.Mutex
-	txt     map[string][]string // name -> character strings
-	a       map[string][]string // name -> IPs
-	updates int
+	mu       sync.Mutex
+	txt      map[string][]string // name -> character strings
+	a        map[string][]string // name -> IPs
+	updates  int
+	requests int // all syntactically valid requests received
+	dropNext int // ask the server to ignore the next N requests
 }
 
 // StartTestServer starts a UDP DNS server on an ephemeral localhost port.
@@ -74,6 +76,21 @@ func (s *TestServer) UpdateCount() int {
 	return s.updates
 }
 
+// Requests returns how many requests were received so far.
+func (s *TestServer) Requests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.requests
+}
+
+// DropNext makes the server silently ignore the next n requests (simulates
+// UDP datagram loss).
+func (s *TestServer) DropNext(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropNext = n
+}
+
 func (s *TestServer) serve(pc net.PacketConn) {
 	buf := make([]byte, 4096)
 	for {
@@ -85,6 +102,14 @@ func (s *TestServer) serve(pc net.PacketConn) {
 		if err := msg.Unpack(); err != nil {
 			continue
 		}
+		s.mu.Lock()
+		s.requests++
+		if s.dropNext > 0 {
+			s.dropNext--
+			s.mu.Unlock()
+			continue // dropped on purpose
+		}
+		s.mu.Unlock()
 		resp := s.handle(msg)
 		if err := resp.Pack(); err != nil {
 			continue

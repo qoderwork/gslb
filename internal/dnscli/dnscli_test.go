@@ -1,6 +1,7 @@
 package dnscli
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,5 +126,75 @@ func TestApplyBuildsCorrectUpdateMessage(t *testing.T) {
 	txt := r.Answer[0].(*dns.TXT)
 	if len(txt.Txt) != 1 || txt.Txt[0] != "192.168.21.88 1765700100 43" {
 		t.Errorf("prereq txt=%v", txt.Txt)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// UDP retry (nsupdate-style): lost datagram is re-sent; responses are not
+// ---------------------------------------------------------------------------
+
+func TestQueryTXTRecoversFromDroppedPacket(t *testing.T) {
+	srv := StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A,192.168.21.88@B")
+	srv.DropNext(1) // simulate one lost UDP datagram
+
+	c, err := NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 1500*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.QueryTXT(context.Background(), "_config.nms.ha.com.")
+	if err != nil {
+		t.Fatalf("QueryTXT should succeed after retry: %v", err)
+	}
+	if len(res.Strings) != 1 || !strings.Contains(res.Strings[0], "backends=") {
+		t.Errorf("unexpected TXT: %v", res.Strings)
+	}
+	if got := srv.Requests(); got != 2 {
+		t.Errorf("server requests = %d, want 2 (1 dropped + 1 ok)", got)
+	}
+}
+
+func TestApplyRecoversFromDroppedPacket(t *testing.T) {
+	srv := StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_owner.nms.ha.com.", "192.168.1.88 1 1")
+	srv.DropNext(1)
+
+	c, err := NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 1500*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Apply(context.Background(), Update{
+		Zone:    "nms.ha.com.",
+		Prereqs: []string{`_owner.nms.ha.com. 30 IN TXT "192.168.1.88 1 1"`},
+		Deletes: []string{"svc.nms.ha.com. 0 IN A 0.0.0.0"},
+		Adds:    []string{"svc.nms.ha.com. 30 IN A 192.168.1.88"},
+	})
+	if err != nil {
+		t.Fatalf("Apply should succeed after retry: %v", err)
+	}
+	if got := srv.Requests(); got != 2 {
+		t.Errorf("server requests = %d, want 2", got)
+	}
+	ips, err := c.QueryA(context.Background(), "svc.nms.ha.com.")
+	if err != nil || len(ips) != 1 || ips[0] != "192.168.1.88" {
+		t.Errorf("A after Apply: ips=%v err=%v", ips, err)
+	}
+}
+
+func TestNoRetryOnRcode(t *testing.T) {
+	srv := StartTestServer(t, "ha-dns-key.", testSecret)
+	c, err := NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 1500*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.QueryTXT(context.Background(), "_missing.nms.ha.com.")
+	if err == nil {
+		t.Fatal("expected NXDOMAIN error")
+	}
+	if !IsNXDomain(err) {
+		t.Errorf("expected NXDOMAIN, got %v", err)
+	}
+	if got := srv.Requests(); got != 1 {
+		t.Errorf("NXDOMAIN response must not be retried: requests = %d", got)
 	}
 }

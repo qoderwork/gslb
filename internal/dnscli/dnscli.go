@@ -23,12 +23,16 @@ import (
 
 // Client talks to one authoritative DNS server with a TSIG identity.
 type Client struct {
-	server  string // host:port
-	keyName string // FQDN with trailing dot
-	signer  dns.TSIGSigner
-	dnsCli  *dns.Client
-	timeout time.Duration
+	server   string // host:port
+	keyName  string // FQDN with trailing dot
+	signer   dns.TSIGSigner
+	timeout  time.Duration
+	attempts int
 }
+
+// defaultAttempts is the total number of UDP sends per operation (initial +
+// 2 retries), mirroring nsupdate's default UDP retry behaviour.
+const defaultAttempts = 3
 
 // New builds a Client. keyFile is a BIND-format key file:
 //
@@ -62,11 +66,11 @@ func New(server, keyName, keyFile string, timeout time.Duration) (*Client, error
 		return nil, errors.New("dnscli: empty key secret")
 	}
 	return &Client{
-		server:  server,
-		keyName: ensureDot(keyName),
-		signer:  dns.HmacTSIG{Secret: raw},
-		dnsCli:  &dns.Client{},
-		timeout: timeout,
+		server:   server,
+		keyName:  ensureDot(keyName),
+		signer:   dns.HmacTSIG{Secret: raw},
+		timeout:  timeout,
+		attempts: defaultAttempts,
 	}, nil
 }
 
@@ -81,11 +85,11 @@ func NewWithSecret(server, keyName, secret string, timeout time.Duration) (*Clie
 		return nil, fmt.Errorf("dnscli: decode secret: %w", err)
 	}
 	return &Client{
-		server:  server,
-		keyName: ensureDot(keyName),
-		signer:  dns.HmacTSIG{Secret: raw},
-		dnsCli:  &dns.Client{},
-		timeout: timeout,
+		server:   server,
+		keyName:  ensureDot(keyName),
+		signer:   dns.HmacTSIG{Secret: raw},
+		timeout:  timeout,
+		attempts: defaultAttempts,
 	}, nil
 }
 
@@ -94,6 +98,72 @@ func ensureDot(s string) string {
 		return s
 	}
 	return strings.TrimSuffix(s, ".") + "."
+}
+
+// roundTrip sends one logically-identical UDP request, rebuilding and
+// re-signing the message for every attempt. A lost datagram (timeout) is
+// retried up to attempts times inside the operation's timeout budget, like
+// nsupdate's default UDP retries. Any DNS response (any RCODE) and a TSIG
+// verification failure end the loop immediately.
+func (c *Client) roundTrip(ctx context.Context, build func() (*dns.Msg, string, error)) (*dns.Msg, error) {
+	total, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	attempts := c.attempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		deadline, ok := total.Deadline()
+		if !ok || total.Err() != nil {
+			break
+		}
+		remain := time.Until(deadline)
+		left := attempts - i
+		perAttempt := remain / time.Duration(left)
+		if perAttempt <= 0 {
+			break
+		}
+		m, reqMAC, err := build()
+		if err != nil {
+			return nil, err
+		}
+		// v2 reads with Transport.ReadTimeout (not the ctx deadline), so
+		// build a per-attempt client whose socket timeouts match the
+		// per-attempt budget.
+		actx, acancel := context.WithTimeout(total, perAttempt)
+		cli := &dns.Client{Transport: dns.NewTransport()}
+		cli.Transport.ReadTimeout = perAttempt
+		cli.Transport.WriteTimeout = perAttempt
+		if cli.Transport.Dialer != nil {
+			cli.Transport.Dialer.Timeout = perAttempt
+		}
+		r, _, err := cli.Exchange(actx, m, "udp", c.server)
+		acancel()
+		if err == nil {
+			if verr := c.verify(r, reqMAC); verr != nil {
+				return nil, verr
+			}
+			return r, nil
+		}
+		lastErr = err
+		if i == attempts-1 {
+			break
+		}
+		// Small pause before re-sending, bounded by the remaining budget.
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-total.Done():
+		}
+	}
+	if lastErr == nil {
+		lastErr = total.Err()
+	}
+	if lastErr == nil {
+		lastErr = context.DeadlineExceeded
+	}
+	return nil, lastErr
 }
 
 // parseKeyFile extracts the key name and base64 secret from a BIND key file.
@@ -142,21 +212,16 @@ type QueryResult struct {
 
 // QueryTXT performs a +norecurse TXT query against the authoritative server.
 func (c *Client) QueryTXT(ctx context.Context, name string) (*QueryResult, error) {
-	m := dns.NewMsg(ensureDot(name), dns.TypeTXT)
-	m.RecursionDesired = false
-	reqMAC := c.sign(m)
-
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-	r, _, err := c.dnsCli.Exchange(ctx, m, "udp", c.server)
+	r, err := c.roundTrip(ctx, func() (*dns.Msg, string, error) {
+		m := dns.NewMsg(ensureDot(name), dns.TypeTXT)
+		m.RecursionDesired = false
+		return m, c.sign(m), nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("dnscli: query %s: %w", name, err)
 	}
 	if r.Rcode != dns.RcodeSuccess {
 		return nil, &RcodeError{Name: name, Rcode: r.Rcode}
-	}
-	if err := c.verify(r, reqMAC); err != nil {
-		return nil, err
 	}
 	out := &QueryResult{}
 	for _, rr := range r.Answer {
@@ -169,21 +234,16 @@ func (c *Client) QueryTXT(ctx context.Context, name string) (*QueryResult, error
 
 // QueryA performs a +norecurse A query and returns the sorted set of IPs.
 func (c *Client) QueryA(ctx context.Context, name string) ([]string, error) {
-	m := dns.NewMsg(ensureDot(name), dns.TypeA)
-	m.RecursionDesired = false
-	reqMAC := c.sign(m)
-
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-	r, _, err := c.dnsCli.Exchange(ctx, m, "udp", c.server)
+	r, err := c.roundTrip(ctx, func() (*dns.Msg, string, error) {
+		m := dns.NewMsg(ensureDot(name), dns.TypeA)
+		m.RecursionDesired = false
+		return m, c.sign(m), nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("dnscli: query %s: %w", name, err)
 	}
 	if r.Rcode != dns.RcodeSuccess {
 		return nil, &RcodeError{Name: name, Rcode: r.Rcode}
-	}
-	if err := c.verify(r, reqMAC); err != nil {
-		return nil, err
 	}
 	var ips []string
 	seen := make(map[string]bool)
@@ -212,51 +272,49 @@ type Update struct {
 //   - nil on success
 //   - *RcodeError when the server rejected it (including prerequisite failure)
 func (c *Client) Apply(ctx context.Context, u Update) error {
-	m := dns.NewMsg(ensureDot(u.Zone), dns.TypeSOA)
-	m.Opcode = dns.OpcodeUpdate
+	r, err := c.roundTrip(ctx, func() (*dns.Msg, string, error) {
+		m := dns.NewMsg(ensureDot(u.Zone), dns.TypeSOA)
+		m.Opcode = dns.OpcodeUpdate
 
-	for _, s := range u.Prereqs {
-		rr, err := parsePrereq(s)
-		if err != nil {
-			return fmt.Errorf("dnscli: bad prerequisite %q: %w", s, err)
+		for _, s := range u.Prereqs {
+			rr, err := parsePrereq(s)
+			if err != nil {
+				return nil, "", fmt.Errorf("dnscli: bad prerequisite %q: %w", s, err)
+			}
+			m.Answer = append(m.Answer, rr)
 		}
-		m.Answer = append(m.Answer, rr)
-	}
-	for _, owner := range u.Deletes {
-		// Delete the whole RRset of the given type by encoding an RR with
-		// ClassNONE/TTL=0; the type is taken from the owner string if present,
-		// otherwise we delete A (the common case for svc records).
-		s := owner
-		if !strings.Contains(s, " ") {
-			s = s + " 0 IN A 0.0.0.0"
+		for _, owner := range u.Deletes {
+			// Delete the whole RRset of the given type by encoding an RR with
+			// ClassNONE/TTL=0; the type is taken from the owner string if present,
+			// otherwise we delete A (the common case for svc records).
+			s := owner
+			if !strings.Contains(s, " ") {
+				s = s + " 0 IN A 0.0.0.0"
+			}
+			rr, err := dns.New(s)
+			if err != nil {
+				return nil, "", fmt.Errorf("dnscli: bad delete %q: %w", s, err)
+			}
+			rr.Header().Class = dns.ClassNONE
+			rr.Header().TTL = 0
+			m.Ns = append(m.Ns, rr)
 		}
-		rr, err := dns.New(s)
-		if err != nil {
-			return fmt.Errorf("dnscli: bad delete %q: %w", s, err)
+		for _, s := range u.Adds {
+			rr, err := dns.New(s)
+			if err != nil {
+				return nil, "", fmt.Errorf("dnscli: bad add %q: %w", s, err)
+			}
+			m.Ns = append(m.Ns, rr)
 		}
-		rr.Header().Class = dns.ClassNONE
-		rr.Header().TTL = 0
-		m.Ns = append(m.Ns, rr)
-	}
-	for _, s := range u.Adds {
-		rr, err := dns.New(s)
-		if err != nil {
-			return fmt.Errorf("dnscli: bad add %q: %w", s, err)
-		}
-		m.Ns = append(m.Ns, rr)
-	}
-
-	reqMAC := c.sign(m)
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-	r, _, err := c.dnsCli.Exchange(ctx, m, "udp", c.server)
+		return m, c.sign(m), nil
+	})
 	if err != nil {
 		return fmt.Errorf("dnscli: update: %w", err)
 	}
 	if r.Rcode != dns.RcodeSuccess {
 		return &RcodeError{Name: u.Zone, Rcode: r.Rcode}
 	}
-	return c.verify(r, reqMAC)
+	return nil
 }
 
 // sign TSIG-signs m and returns the request MAC (needed for response MAC

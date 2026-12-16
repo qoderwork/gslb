@@ -277,6 +277,8 @@ send
 
 **收益**：去掉对 `nsupdate`/`dig` 外部命令的依赖（虽现场已装 bind-utils），错误判断从解析命令行输出变成直接的 `Msg.Rcode`，CAS 失败判定更可靠；单二进制部署更干净。
 
+**传输与重试**：默认 UDP（与 nsupdate 一致）。`internal/dnscli` 的 `roundTrip` 把一次查询/UPDATE 的总超时等分成最多 3 次尝试（每次重建并重新签名消息，类似 nsupdate 的 `-r`/`-u` UDP 重试）；仅传输错误重试，服务器返回任何 RCODE 或 TSIG 校验失败立即返回、不重试。
+
 ## 六、DNS 侧配置（独立 zone `nms.ha.com`，10.0.0.72 的 BIND9 容器）
 
 现场 BIND9 跑在 `/opt/jingc/bind9` 的 Docker Compose：`config/` → `/etc/bind`，`zones/` → `/var/lib/bind`，容器名 `bind9`，`named -u bind -g`。直接在该机以 root 跑 `scripts/bind-setup.sh`（默认 zone=`nms.ha.com`、key=`ha-dns-key.`，可传 `ZONE KEY_NAME`）：备份 `config/`、`zones/` → 生成 key → 写 include → 容器内 `named-checkconf`/`named-checkzone` 校验 → 仅在变更时 `docker restart bind9`。
