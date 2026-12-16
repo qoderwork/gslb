@@ -1,0 +1,43 @@
+# gslb - health-gated dynamic DNS updater (lightweight GSLB).
+# Local per-node configuration. Shared backend candidates live in DNS TXT
+# (_config.ha.harman.com), not here.
+
+service:
+  user: gslb
+  group: ""
+  binary_path: /usr/local/bin/gslb
+  config_path: /etc/gslb/gslb.yaml
+  work_dir: /var/lib/gslb
+  log_dir: /var/log/gslb
+  unit_name: gslb.service
+
+dns:
+  server: 10.0.0.72:53
+  zone: ha.harman.com.
+  service_name: svc.ha.harman.com.
+  key_file: /etc/gslb/ha-dns-key.key
+  key_name: ha-dns-key.
+  config_txt: _config.ha.harman.com.
+  owner_txt: _owner.ha.harman.com.
+  record_ttl: 30
+
+lease:
+  ttl: 30s
+  renew_interval: 10s
+
+probe:
+  interval: 2s
+  timeout: 1s
+  fail_threshold: 3
+  ok_threshold: 2
+  mode: http            # http | tcp
+  http_path: /healthz
+  port: 8080
+
+# This node's identity. site is used for link-failure misjudgement guard;
+# node_ip must match one of the candidates in the shared TXT config.
+site: A
+node_ip: 192.168.1.88
+
+watchdog:
+  enabled: true

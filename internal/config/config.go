@@ -1,0 +1,261 @@
+// Package config loads and validates gslb's local per-node configuration.
+//
+// Shared backend candidates are NOT here: they live in the DNS TXT record
+// named by DNS.ConfigTxt so one edit reaches all nodes (see internal/dnscli).
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	DefaultConfigPath = "/etc/gslb/gslb.yaml"
+	DefaultUser       = "gslb"
+	DefaultUnitName   = "gslb.service"
+)
+
+// Config is the local configuration for one gslb agent.
+type Config struct {
+	Service  ServiceConfig  `yaml:"service"`
+	DNS      DNSConfig      `yaml:"dns"`
+	Lease    LeaseConfig    `yaml:"lease"`
+	Probe    ProbeConfig    `yaml:"probe"`
+	Site     string         `yaml:"site"`
+	NodeIP   string         `yaml:"node_ip"`
+	Watchdog WatchdogConfig `yaml:"watchdog"`
+}
+
+// ServiceConfig mirrors ismad's service block: systemd install metadata.
+type ServiceConfig struct {
+	User       string `yaml:"user"`
+	Group      string `yaml:"group,omitempty"`
+	BinaryPath string `yaml:"binary_path"`
+	ConfigPath string `yaml:"config_path"`
+	WorkDir    string `yaml:"work_dir"`
+	LogDir     string `yaml:"log_dir"`
+	UnitName   string `yaml:"unit_name"`
+}
+
+// DNSConfig describes the shared authoritative server and zone we write to.
+type DNSConfig struct {
+	Server      string `yaml:"server"`       // host:port, e.g. 10.0.0.72:53
+	Zone        string `yaml:"zone"`         // ha.harman.com.
+	ServiceName string `yaml:"service_name"` // svc.ha.harman.com.
+	KeyFile     string `yaml:"key_file"`     // BIND-format key file, base64 secret
+	KeyName     string `yaml:"key_name"`     // TSIG key name, trailing dot
+	ConfigTxt   string `yaml:"config_txt"`   // _config.ha.harman.com.
+	OwnerTxt    string `yaml:"owner_txt"`    // _owner.ha.harman.com.
+	RecordTTL   uint32 `yaml:"record_ttl"`   // A-record TTL in seconds
+}
+
+// LeaseConfig controls the TXT lease used for single-writer selection.
+type LeaseConfig struct {
+	TTL           time.Duration `yaml:"ttl"`
+	RenewInterval time.Duration `yaml:"renew_interval"`
+}
+
+// ProbeConfig controls health checking of all candidates.
+type ProbeConfig struct {
+	Interval      time.Duration `yaml:"interval"`
+	Timeout       time.Duration `yaml:"timeout"`
+	FailThreshold int           `yaml:"fail_threshold"`
+	OKThreshold   int           `yaml:"ok_threshold"`
+	Mode          string        `yaml:"mode"` // http | tcp
+	HTTPPath      string        `yaml:"http_path"`
+	Port          int           `yaml:"port"`
+}
+
+// WatchdogConfig controls systemd sd_notify heartbeat.
+type WatchdogConfig struct {
+	Enabled bool `yaml:"enabled"`
+}
+
+// Default returns a usable configuration with safe, conservative values.
+func Default() *Config {
+	return &Config{
+		Service: ServiceConfig{
+			User:       DefaultUser,
+			BinaryPath: "/usr/local/bin/gslb",
+			ConfigPath: DefaultConfigPath,
+			WorkDir:    "/var/lib/gslb",
+			LogDir:     "/var/log/gslb",
+			UnitName:   DefaultUnitName,
+		},
+		DNS: DNSConfig{
+			Server:      "10.0.0.72:53",
+			Zone:        "ha.harman.com.",
+			ServiceName: "svc.ha.harman.com.",
+			KeyFile:     "/etc/gslb/ha-dns-key.key",
+			KeyName:     "ha-dns-key.",
+			ConfigTxt:   "_config.ha.harman.com.",
+			OwnerTxt:    "_owner.ha.harman.com.",
+			RecordTTL:   30,
+		},
+		Lease: LeaseConfig{
+			TTL:           30 * time.Second,
+			RenewInterval: 10 * time.Second,
+		},
+		Probe: ProbeConfig{
+			Interval:      2 * time.Second,
+			Timeout:       1 * time.Second,
+			FailThreshold: 3,
+			OKThreshold:   2,
+			Mode:          "http",
+			HTTPPath:      "/healthz",
+			Port:          8080,
+		},
+		Site:     "", // operator must set; empty is rejected by Validate
+		NodeIP:   "", // operator must set; empty is rejected by Validate
+		Watchdog: WatchdogConfig{Enabled: true},
+	}
+}
+
+// LoadFile reads path and returns a validated config.
+func LoadFile(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	return Parse(b)
+}
+
+// Parse decodes YAML and fills unspecified fields from Default.
+func Parse(b []byte) (*Config, error) {
+	cfg := Default()
+	if err := yaml.Unmarshal(b, cfg); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// WriteTemplate writes a commented default config to w (used by install).
+func WriteTemplate(w io.Writer) error {
+	b, err := yaml.Marshal(Default())
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(b)
+	return err
+}
+
+// Validate checks the config is complete and internally consistent.
+func (c *Config) Validate() error {
+	var errs []string
+	add := func(format string, args ...any) {
+		errs = append(errs, fmt.Sprintf(format, args...))
+	}
+
+	if c.Service.User == "" {
+		add("service.user must not be empty")
+	}
+	if c.Service.ConfigPath == "" {
+		add("service.config_path must not be empty")
+	}
+	if c.Service.UnitName == "" {
+		add("service.unit_name must not be empty")
+	}
+
+	if c.DNS.Server == "" {
+		add("dns.server must not be empty")
+	} else if host, _, err := net.SplitHostPort(c.DNS.Server); err != nil || host == "" {
+		add("dns.server must be host:port, got %q", c.DNS.Server)
+	}
+	for name, v := range map[string]string{
+		"dns.zone":         c.DNS.Zone,
+		"dns.service_name": c.DNS.ServiceName,
+		"dns.key_file":     c.DNS.KeyFile,
+		"dns.key_name":     c.DNS.KeyName,
+		"dns.config_txt":   c.DNS.ConfigTxt,
+		"dns.owner_txt":    c.DNS.OwnerTxt,
+	} {
+		if v == "" {
+			add("%s must not be empty", name)
+		}
+	}
+	for name, v := range map[string]string{
+		"dns.zone":         c.DNS.Zone,
+		"dns.service_name": c.DNS.ServiceName,
+		"dns.key_name":     c.DNS.KeyName,
+		"dns.config_txt":   c.DNS.ConfigTxt,
+		"dns.owner_txt":    c.DNS.OwnerTxt,
+	} {
+		if v != "" && !strings.HasSuffix(v, ".") {
+			add("%s must be an absolute FQDN with trailing dot: %q", name, v)
+		}
+	}
+	if c.DNS.RecordTTL == 0 {
+		add("dns.record_ttl must be > 0")
+	}
+
+	if c.Lease.TTL <= 0 {
+		add("lease.ttl must be > 0")
+	}
+	if c.Lease.RenewInterval <= 0 {
+		add("lease.renew_interval must be > 0")
+	}
+	if c.Lease.TTL > 0 && c.Lease.RenewInterval >= c.Lease.TTL {
+		add("lease.renew_interval (%s) must be < lease.ttl (%s)", c.Lease.RenewInterval, c.Lease.TTL)
+	}
+
+	if c.Probe.Interval <= 0 {
+		add("probe.interval must be > 0")
+	}
+	if c.Probe.Timeout <= 0 {
+		add("probe.timeout must be > 0")
+	}
+	if c.Probe.Timeout >= c.Probe.Interval {
+		add("probe.timeout (%s) must be < probe.interval (%s)", c.Probe.Timeout, c.Probe.Interval)
+	}
+	if c.Probe.FailThreshold < 1 {
+		add("probe.fail_threshold must be >= 1")
+	}
+	if c.Probe.OKThreshold < 1 {
+		add("probe.ok_threshold must be >= 1")
+	}
+	switch c.Probe.Mode {
+	case "http":
+		if c.Probe.HTTPPath == "" || !strings.HasPrefix(c.Probe.HTTPPath, "/") {
+			add("probe.http_path must start with / when mode=http")
+		}
+	case "tcp":
+		// port checked below
+	default:
+		add("probe.mode must be http or tcp, got %q", c.Probe.Mode)
+	}
+	if c.Probe.Port < 1 || c.Probe.Port > 65535 {
+		add("probe.port must be in 1..65535")
+	}
+
+	if c.Site == "" {
+		add("site must not be empty (e.g. A or B)")
+	}
+	if c.NodeIP == "" || net.ParseIP(c.NodeIP) == nil {
+		add("node_ip must be a valid IP, got %q", c.NodeIP)
+	}
+
+	if len(errs) > 0 {
+		return errors.New("invalid config: " + strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// WatchdogSec returns the systemd WatchdogSec value: one full probe cycle
+// times three, tolerating two consecutive slow/failed cycles (ismad's rule).
+func (c *Config) WatchdogSec() int {
+	secs := int(c.Probe.Interval.Seconds() * 3)
+	if secs < 3 {
+		secs = 3
+	}
+	return secs
+}

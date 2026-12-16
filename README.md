@@ -1,0 +1,92 @@
+# gslb
+
+**gslb** stands for **Global Server Load Balancing** — health-gated, DNS-based
+global server load balancing (the DNS scheduling layer) for the three
+NMS/nginx nodes across sites A (`192.168.1.x`) and B (`192.168.21.x`).
+
+It keeps `svc.ha.harman.com` pointing at the healthy backends. It does **not**
+touch `nms.harman.com` (owned by InfoScale VCS), does not do request-level
+load balancing (that is nginx's job), and does not depend on Ceph.
+
+The name is intentionally broader than "dns-update": the same control loop can
+grow into multi-domain, weighted, site-aware/view-based and other GSLB features
+without renaming the program.
+
+See [docs/design.md](docs/design.md) for the full design, rationale and the
+comparison with Raft/etcd (including why no cluster is needed here).
+
+## How it works (one cycle)
+
+1. Read shared backend config from DNS TXT `_config.ha.harman.com`
+   (`backends=IP@SITE,...`, TTL, probe thresholds). One edit reaches all nodes.
+2. Probe **all** candidates concurrently (HTTP `/healthz` or TCP), with
+   hysteresis and a cross-site link-failure guard (a whole remote site being
+   unreachable while the local site is healthy is treated as a link cut, not
+   a service outage).
+3. Try to acquire/renew a DNS TXT lease `_owner.ha.harman.com` using an RFC 2136
+   prerequisite CAS. Only the lease holder proceeds.
+4. Reconcile `svc.ha.harman.com` A RRset to the healthy IPs: `delete + add` in
+   one UPDATE, itself guarded by a prerequisite on the lease text. Idempotent:
+   no write when the set is unchanged. Read-back verifies the result.
+
+## Build
+
+```bash
+make build          # -> bin/gslb
+make ci             # fmt + vet + tidy + lint + race tests + build
+```
+
+On Windows, `go test -race` needs the CGO workaround (the Makefile applies it):
+`CGO_CFLAGS="-O2 -g" CGO_LDFLAGS="-lsynchronization"`.
+
+## DNS server preparation
+
+Run `scripts/bind-setup.sh` as root on `10.0.0.72`. It creates a dedicated
+TSIG key and the `ha.harman.com` child zone with `allow-update` limited to
+that key — no permission to change `harman.com` itself. Delegate `ha` from
+`harman.com` manually (the script prints the exact records).
+
+Copy the generated key file to each VM:
+
+```bash
+sudo install -o root -g gslb -m 0640 ha-dns-key.key /etc/gslb/ha-dns-key.key
+```
+
+## Install on each VM
+
+```bash
+sudo ./gslb install --config ./gslb.yaml --source-dir ./dist --create-user
+sudo systemctl status gslb
+journalctl -u gslb -f
+```
+
+The daemon runs as `gslb` via systemd (not in the NMS compose stack), so an
+NMS container restart cannot stop DNS failover. `install` keeps an existing
+`/etc/gslb/gslb.yaml` (writes a `.new` template instead) and rolls back on
+any failure.
+
+Set `site` / `node_ip` in `gslb.yaml` per node (A: `192.168.1.88`,
+B: `192.168.21.88`, `192.168.21.99`).
+
+## Operations
+
+```bash
+gslb validate-config --config /etc/gslb/gslb.yaml
+gslb check                        # DNS/key/shared-config health
+gslb config-show                  # current shared config + A set
+gslb set-config --backends '192.168.1.88@A,192.168.21.88@B,192.168.21.99@B' \
+                  --ttl 30 --interval 2 --fail 3 --ok 2 --probe http:/healthz:8080
+gslb once --json                  # one decision cycle (debugging)
+gslb uninstall [--purge]
+```
+
+## Design notes
+
+- **No cluster**: single writer selected by a lease; no etcd/Raft/memberlist.
+  Trade-offs and the quorum trap of a 1+2 cross-site cluster are in docs/design.md §4.3–4.4.
+- **DNS library**: `codeberg.org/miekg/dns` v2 (validated: UPDATE + TSIG +
+  prerequisite CAS). API differences from v1 are documented in docs/design.md §5.7.
+- **Split-brain**: two locks — lease claim CAS (§5.3) and lease prerequisite on
+  every A write (§5.4). `TestStaleLeaderCannotOverwrite` proves a stale leader
+  cannot overwrite the successor's record.
+- **All-backends-down**: the A RRset is left as-is (last known good), never deleted.

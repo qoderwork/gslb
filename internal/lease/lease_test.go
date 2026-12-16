@@ -1,0 +1,65 @@
+package lease
+
+import (
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"gslb/internal/dnscli"
+)
+
+func TestParseAndFormat(t *testing.T) {
+	raw := format("192.168.21.88", 1765700000, 42)
+	l, err := parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.OwnerIP != "192.168.21.88" || l.Expiry != 1765700000 || l.Generation != 42 {
+		t.Errorf("parsed=%+v", l)
+	}
+	if l.Raw != raw {
+		t.Errorf("raw=%q want %q", l.Raw, raw)
+	}
+}
+
+func TestParseMalformed(t *testing.T) {
+	for _, raw := range []string{"", "onlyip", "ip abc 1", "ip 123 xyz"} {
+		if _, err := parse(raw); err == nil {
+			t.Errorf("parse(%q) should fail", raw)
+		}
+	}
+}
+
+func TestExpired(t *testing.T) {
+	past := &Lease{Expiry: time.Now().Add(-time.Minute).Unix()}
+	future := &Lease{Expiry: time.Now().Add(time.Minute).Unix()}
+	if !expired(past) {
+		t.Error("past lease should be expired")
+	}
+	if expired(future) {
+		t.Error("future lease should be live")
+	}
+}
+
+func TestPrereqNotExist(t *testing.T) {
+	s := dnscli.PrereqNotExist("_owner.ha.harman.com")
+	if s != "!nonexist:_owner.ha.harman.com." {
+		t.Errorf("token=%q", s)
+	}
+}
+
+func TestManagerHeldEmptyInitially(t *testing.T) {
+	m := New(nil, "ha.harman.com.", "_owner.ha.harman.com.", "192.168.1.88",
+		30*time.Second, 10*time.Second, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if m.Held() != "" {
+		t.Errorf("Held should be empty, got %q", m.Held())
+	}
+	if m.RenewInterval() != 10*time.Second {
+		t.Errorf("RenewInterval=%s", m.RenewInterval())
+	}
+	if !strings.HasSuffix(m.ownerTxt, ".") {
+		t.Errorf("ownerTxt=%q", m.ownerTxt)
+	}
+}

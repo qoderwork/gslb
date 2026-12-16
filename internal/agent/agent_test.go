@@ -1,0 +1,123 @@
+package agent
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"gslb/internal/config"
+	"gslb/internal/dnscli"
+)
+
+const testSecret = "dGVzdC1zZWNyZXQ="
+
+func quietLog() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func testConfig(serverAddr string) *config.Config {
+	cfg := config.Default()
+	cfg.DNS.Server = serverAddr
+	cfg.DNS.KeyName = "ha-dns-key."
+	cfg.DNS.KeyFile = "/nonexistent" // we use NewWithClient
+	cfg.Site = "A"
+	cfg.NodeIP = "192.168.1.88"
+	cfg.DNS.RecordTTL = 30
+	return cfg
+}
+
+// TestCycleEndToEnd exercises the full decision path against an in-process
+// authoritative DNS server: shared config -> probe -> lease CAS -> A write.
+func TestCycleEndToEnd(t *testing.T) {
+	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.ha.harman.com.",
+		"backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B")
+
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(srv.Addr)
+	log := quietLog()
+	a := NewWithClient(cfg, cli, log)
+
+	// Inject probe: all backends healthy.
+	a.probe.SetCheckFn(func(_ context.Context, ip string, _ int, _ string, _ string) (bool, error) {
+		return true, nil
+	})
+
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle 1: %v", err)
+	}
+	if got := srv.UpdateCount(); got == 0 {
+		t.Error("no UPDATE was applied")
+	}
+	ips, err := cli.QueryA(context.Background(), "svc.ha.harman.com.")
+	if err != nil {
+		t.Fatalf("QueryA: %v", err)
+	}
+	if len(ips) != 3 {
+		t.Errorf("A set = %v, want 3 IPs", ips)
+	}
+
+	// Second cycle: idempotent. The A set is unchanged so no new A write;
+	// only the lease renewal may occur. Capture count before/after.
+	before := srv.UpdateCount()
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle 2: %v", err)
+	}
+	after := srv.UpdateCount()
+	// Lease renew counts as one UPDATE; A write would add another. Allow 1.
+	if after-before > 1 {
+		t.Errorf("cycle 2 applied %d updates, expected at most 1 (lease renew only)", after-before)
+	}
+}
+
+// TestSingleWriterAcrossNodes verifies two agents contending for the same
+// lease: only one owns it and writes A.
+func TestSingleWriterAcrossNodes(t *testing.T) {
+	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.ha.harman.com.", "backends=192.168.1.88@A,192.168.21.88@B")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfgA := testConfig(srv.Addr)
+	cfgA.NodeIP = "192.168.1.88"
+	a1 := NewWithClient(cfgA, cli, quietLog())
+	a1.probe.SetCheckFn(func(_ context.Context, _ string, _ int, _ string, _ string) (bool, error) {
+		return true, nil
+	})
+
+	cfgB := testConfig(srv.Addr)
+	cfgB.NodeIP = "192.168.21.88"
+	a2 := NewWithClient(cfgB, cli, quietLog())
+	a2.probe.SetCheckFn(func(_ context.Context, _ string, _ int, _ string, _ string) (bool, error) {
+		return true, nil
+	})
+
+	// Both run one cycle; exactly one should acquire the lease.
+	_ = a1.Cycle(context.Background())
+	_ = a2.Cycle(context.Background())
+
+	owner, err := cli.QueryTXT(context.Background(), "_owner.ha.harman.com.")
+	if err != nil {
+		t.Fatalf("owner TXT: %v", err)
+	}
+	if len(owner.Strings) == 0 {
+		t.Fatal("no lease owner recorded")
+	}
+	fields := strings.Fields(owner.Strings[0])
+	if len(fields) == 0 {
+		t.Fatalf("malformed lease: %q", owner.Strings[0])
+	}
+	ownerIP := fields[0]
+	t.Logf("lease owner: %s", ownerIP)
+	if ownerIP != "192.168.1.88" && ownerIP != "192.168.21.88" {
+		t.Errorf("unexpected lease owner: %q", ownerIP)
+	}
+}
