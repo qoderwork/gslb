@@ -64,13 +64,16 @@ type LeaseConfig struct {
 
 // ProbeConfig controls health checking of all candidates.
 type ProbeConfig struct {
-	Interval      time.Duration `yaml:"interval"`
-	Timeout       time.Duration `yaml:"timeout"`
-	FailThreshold int           `yaml:"fail_threshold"`
-	OKThreshold   int           `yaml:"ok_threshold"`
-	Mode          string        `yaml:"mode"` // http | tcp
-	HTTPPath      string        `yaml:"http_path"`
-	Port          int           `yaml:"port"`
+	Interval        time.Duration `yaml:"interval"`
+	Timeout         time.Duration `yaml:"timeout"`
+	FailThreshold   int           `yaml:"fail_threshold"`
+	OKThreshold     int           `yaml:"ok_threshold"`
+	Mode            string        `yaml:"mode"` // http | https | tcp
+	HTTPPath        string        `yaml:"http_path"`
+	HTTPMethod      string        `yaml:"http_method"` // GET | HEAD
+	Port            int           `yaml:"port"`
+	TLSInsecure     bool          `yaml:"tls_insecure"`      // skip TLS verification (like curl -k)
+	AcceptAnyStatus bool          `yaml:"accept_any_status"` // any HTTP response means reachable
 }
 
 // WatchdogConfig controls systemd sd_notify heartbeat.
@@ -108,9 +111,15 @@ func Default() *Config {
 			Timeout:       1 * time.Second,
 			FailThreshold: 3,
 			OKThreshold:   2,
-			Mode:          "http",
-			HTTPPath:      "/healthz",
-			Port:          8080,
+			// Default check mirrors report_infoscale_status.sh network_ok():
+			// curl -k -I https://<host>:1443/api/reportHAStatus, any HTTP
+			// response means reachable. Replace when a real health API exists.
+			Mode:            "https",
+			HTTPPath:        "/api/reportHAStatus",
+			HTTPMethod:      "HEAD",
+			Port:            1443,
+			TLSInsecure:     true,
+			AcceptAnyStatus: true,
 		},
 		Site:     "", // operator must set; empty is rejected by Validate
 		NodeIP:   "", // operator must set; empty is rejected by Validate
@@ -224,14 +233,19 @@ func (c *Config) Validate() error {
 		add("probe.ok_threshold must be >= 1")
 	}
 	switch c.Probe.Mode {
-	case "http":
+	case "http", "https":
 		if c.Probe.HTTPPath == "" || !strings.HasPrefix(c.Probe.HTTPPath, "/") {
-			add("probe.http_path must start with / when mode=http")
+			add("probe.http_path must start with / when mode=%s", c.Probe.Mode)
+		}
+		switch strings.ToUpper(c.Probe.HTTPMethod) {
+		case "", "GET", "HEAD":
+		default:
+			add("probe.http_method must be GET or HEAD, got %q", c.Probe.HTTPMethod)
 		}
 	case "tcp":
 		// port checked below
 	default:
-		add("probe.mode must be http or tcp, got %q", c.Probe.Mode)
+		add("probe.mode must be http, https or tcp, got %q", c.Probe.Mode)
 	}
 	if c.Probe.Port < 1 || c.Probe.Port > 65535 {
 		add("probe.port must be in 1..65535")

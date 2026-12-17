@@ -251,7 +251,7 @@ func cmdSetConfig(args []string) error {
 	interval := fs.Int("interval", 2, "probe interval seconds")
 	failN := fs.Int("fail", 3, "failure threshold")
 	okN := fs.Int("ok", 2, "success threshold")
-	probe := fs.String("probe", "http:/healthz:8080", "probe spec")
+	probe := fs.String("probe", "https:/api/reportHAStatus:1443", "probe spec")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

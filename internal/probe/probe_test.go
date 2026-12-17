@@ -119,3 +119,29 @@ func TestAllDownNoGuard(t *testing.T) {
 		t.Errorf("all should be down: %+v", r)
 	}
 }
+
+func TestHTTPSProbeAcceptAnyStatus(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusMethodNotAllowed) // e.g. HEAD on reportHAStatus
+	}))
+	defer srv.Close()
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
+	port, _ := strconv.Atoi(portStr)
+	eps := []updater.Candidate{{IP: "127.0.0.1", Site: "A"}}
+
+	// network_ok semantics: any HTTP response counts as reachable (HEAD -> 405).
+	c := New("A", 1, 1, 2*time.Second, quietLog())
+	c.ConfigureHTTP("HEAD", true, true)
+	t.Cleanup(c.client.CloseIdleConnections)
+	if r := c.Check(context.Background(), eps, port, "https", "/api/reportHAStatus"); len(r.Healthy) != 1 {
+		t.Errorf("accept_any_status should treat 405 as reachable: %+v", r)
+	}
+
+	// Strict health mode: 405 is not healthy.
+	c2 := New("A", 1, 1, 2*time.Second, quietLog())
+	c2.ConfigureHTTP("HEAD", true, false)
+	t.Cleanup(c2.client.CloseIdleConnections)
+	if r := c2.Check(context.Background(), eps, port, "https", "/api/reportHAStatus"); len(r.Down) != 1 {
+		t.Errorf("strict mode should treat 405 as down: %+v", r)
+	}
+}

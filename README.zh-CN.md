@@ -19,8 +19,11 @@
 
 1. 从 DNS TXT `_config.nms.ha.com` 读共享后端配置
    （`backends=IP@SITE,...`、TTL、探测阈值）。改一处，三节点生效。
-2. 并发探测**全部**候选（HTTP `/healthz` 或 TCP），带滞回与跨站点链路故障防护
-   （远端站点整体不可达、而本站点健康时，按链路断处理而非服务全挂）。
+2. 并发探测**全部**候选（HTTP(S) 或 TCP），带滞回与跨站点链路故障防护
+   （远端站点整体不可达、而本站点健康时，按链路断处理而非服务全挂）。当前默认
+   探法沿用 `report_infoscale_status.sh` 的 `network_ok()`：
+   `HEAD https://<ip>:1443/api/reportHAStatus`、跳过证书校验、任意 HTTP 响应即算
+   可达——临时方案，待有正式健康接口再替换。
 3. 用 RFC 2136 prerequisite CAS 抢占 / 续约 DNS TXT 租约 `_owner.nms.ha.com`。
    只有租约持有者继续后续步骤。
 4. 把 `svc.nms.ha.com` 的 A RRset 对齐到健康 IP：一个 UPDATE 内 `delete + add`，
@@ -84,7 +87,7 @@ gslb validate-config --config /etc/gslb/gslb.yaml
 gslb check                        # DNS / key / 共享配置自检
 gslb config-show                  # 查看当前共享配置 + A 集合
 gslb set-config --backends '192.168.1.88@A,192.168.21.88@B,192.168.21.99@B' \
-                  --ttl 30 --interval 2 --fail 3 --ok 2 --probe http:/healthz:8080
+                  --ttl 30 --interval 2 --fail 3 --ok 2 --probe https:/api/reportHAStatus:1443
 gslb once --json                  # 跑一个决策周期（调试用）
 gslb uninstall [--purge]
 ```

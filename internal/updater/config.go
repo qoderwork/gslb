@@ -31,7 +31,7 @@ type SharedConfig struct {
 // _config.<zone>. Two strings are expected:
 //
 //	backends=1.2.3.4@A,5.6.7.8@B
-//	ttl=30 interval=2 fail=3 ok=2 probe=http:/healthz:8080
+//	ttl=30 interval=2 fail=3 ok=2 probe=https:/api/reportHAStatus:1443
 //
 // Unknown keys are ignored (forward compatible). Site tags default to an
 // empty string and are inferred from the IP network when used.
@@ -41,9 +41,9 @@ func ParseSharedConfig(stringsIn []string) (*SharedConfig, error) {
 		Interval:  2 * time.Second,
 		FailN:     3,
 		OKN:       2,
-		ProbeMode: "http",
-		ProbePath: "/healthz",
-		Port:      8080,
+		ProbeMode: "https",
+		ProbePath: "/api/reportHAStatus",
+		Port:      1443,
 	}
 	seenBackends := false
 	for _, s := range stringsIn {
@@ -134,7 +134,8 @@ func parseBackends(val string) ([]Candidate, error) {
 	return out, nil
 }
 
-// parseProbe accepts "http:/healthz:8080" or "tcp::8080".
+// parseProbe accepts "http:/healthz:8080", "https:/api/reportHAStatus:1443"
+// or "tcp::8080".
 func parseProbe(val string) (mode, path string, port int, err error) {
 	parts := strings.Split(val, ":")
 	if len(parts) < 2 {
@@ -142,9 +143,9 @@ func parseProbe(val string) (mode, path string, port int, err error) {
 	}
 	mode = strings.ToLower(parts[0])
 	switch mode {
-	case "http":
+	case "http", "https":
 		if len(parts) < 3 || parts[1] == "" {
-			return "", "", 0, fmt.Errorf("http probe needs path:port, got %q", val)
+			return "", "", 0, fmt.Errorf("%s probe needs path:port, got %q", mode, val)
 		}
 		path = parts[1]
 		if !strings.HasPrefix(path, "/") {

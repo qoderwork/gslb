@@ -8,6 +8,7 @@ package probe
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
@@ -51,6 +52,10 @@ type Checker struct {
 	okN       int
 	log       *slog.Logger
 
+	method      string // HTTP method: GET or HEAD
+	tlsInsecure bool   // skip TLS cert verification (like curl -k)
+	acceptAny   bool   // any HTTP response means reachable (network_ok semantics)
+
 	// checkFn is injectable for tests; default is checkOne (real HTTP/TCP).
 	checkFn func(ctx context.Context, ip string, port int, mode, path string) (bool, error)
 }
@@ -83,6 +88,11 @@ func New(localSite string, failN, okN int, timeout time.Duration, log *slog.Logg
 				MaxIdleConns:        16,
 				MaxIdleConnsPerHost: 2,
 				IdleConnTimeout:     30 * time.Second,
+			},
+			// Do not follow redirects: the status itself is the probe basis
+			// (e.g. HTTP 8080 on nms-web answers 301 on every path).
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
 			},
 		},
 		localSite: strings.ToUpper(localSite),
@@ -207,6 +217,24 @@ func (c *Checker) Check(ctx context.Context, eps []updater.Candidate, port int, 
 	return res
 }
 
+// ConfigureHTTP sets HTTP probe options: method ("GET"/"HEAD"), whether to
+// skip TLS certificate verification (like curl -k) and whether any HTTP
+// response counts as reachable (network_ok semantics). Call before Check.
+func (c *Checker) ConfigureHTTP(method string, tlsInsecure, acceptAnyStatus bool) {
+	c.method = strings.ToUpper(method)
+	c.tlsInsecure = tlsInsecure
+	c.acceptAny = acceptAnyStatus
+	tr := &http.Transport{
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     30 * time.Second,
+	}
+	if tlsInsecure {
+		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // internal ALARM_URL uses a private/self-signed cert (curl -k)
+	}
+	c.client.Transport = tr
+}
+
 // CheckWithConfig is a convenience wrapper that derives endpoint parameters
 // from the shared config (ports/mode/path are common to all candidates).
 func (c *Checker) CheckWithConfig(ctx context.Context, cfg *updater.SharedConfig, mode, path string) Result {
@@ -233,9 +261,17 @@ func (c *Checker) checkOne(ctx context.Context, ip string, port int, mode, path 
 		}
 		_ = conn.Close()
 		return true, nil
-	case "http", "":
-		url := fmt.Sprintf("http://%s%s", addr, path)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	case "http", "https", "":
+		scheme := "http"
+		if mode == "https" {
+			scheme = "https"
+		}
+		url := fmt.Sprintf("%s://%s%s", scheme, addr, path)
+		method := c.method
+		if method == "" {
+			method = http.MethodGet
+		}
+		req, err := http.NewRequestWithContext(ctx, method, url, nil)
 		if err != nil {
 			return false, err
 		}
@@ -244,6 +280,11 @@ func (c *Checker) checkOne(ctx context.Context, ip string, port int, mode, path 
 			return false, err
 		}
 		defer resp.Body.Close()
+		if c.acceptAny {
+			// network_ok() semantics: any HTTP response (not a transport error)
+			// proves the endpoint is reachable, regardless of status code.
+			return true, nil
+		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 			return true, nil
 		}

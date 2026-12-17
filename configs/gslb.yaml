@@ -30,9 +30,16 @@ probe:
   timeout: 1s
   fail_threshold: 3
   ok_threshold: 2
-  mode: http            # http | tcp
-  http_path: /healthz
-  port: 8080
+  # Default check mirrors report_infoscale_status.sh network_ok():
+  # curl -k -I https://<ip>:1443/api/reportHAStatus
+  # any HTTP response (not a transport error) counts as reachable.
+  # Replace with a proper health API when one exists.
+  mode: https              # http | https | tcp
+  http_path: /api/reportHAStatus
+  http_method: HEAD        # GET | HEAD
+  port: 1443
+  tls_insecure: true       # skip TLS cert verification (curl -k)
+  accept_any_status: true  # any HTTP response means reachable
 
 # This node's identity. site is used for link-failure misjudgement guard;
 # node_ip must match one of the candidates in the shared TXT config.

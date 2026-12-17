@@ -66,7 +66,7 @@ func TestWriteTemplateIsValidYAML(t *testing.T) {
 	if cfg.Site != "" || cfg.NodeIP != "" {
 		t.Errorf("template site/node_ip = %q/%q, want empty so operator must fill", cfg.Site, cfg.NodeIP)
 	}
-	if cfg.DNS.Server != "10.0.0.72:53" || cfg.Probe.Mode != "http" {
+	if cfg.DNS.Server != "10.0.0.72:53" || cfg.Probe.Mode != "https" {
 		t.Errorf("template lost defaults: server=%q mode=%q", cfg.DNS.Server, cfg.Probe.Mode)
 	}
 }
