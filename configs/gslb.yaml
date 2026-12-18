@@ -27,7 +27,7 @@ service:
 dns:
   server: 10.0.0.72:53
   zone: nms.ha.com.
-  service_name: svc.nms.ha.com.
+  service_name: nms.ha.com.
   key_file: /etc/gslb/ha-dns-key.key
   key_name: ha-dns-key.
   config_txt: _config.nms.ha.com.

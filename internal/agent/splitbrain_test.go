@@ -21,7 +21,7 @@ func TestStaleLeaderCannotOverwrite(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	srv.SeedA("svc.nms.ha.com.", "192.168.1.88")
+	srv.SeedA("nms.ha.com.", "192.168.1.88")
 
 	// After a handover, the lease belongs to the new leader (generation 7).
 	newLease := fmt.Sprintf("192.168.21.88 %d 7", time.Now().Add(30*time.Second).Unix())
@@ -32,8 +32,8 @@ func TestStaleLeaderCannotOverwrite(t *testing.T) {
 	up := dnscli.Update{
 		Zone:    "nms.ha.com.",
 		Prereqs: []string{`_owner.nms.ha.com. 0 IN TXT "` + escapeTXT(staleLease) + `"`},
-		Deletes: []string{"svc.nms.ha.com. A"},
-		Adds:    []string{"svc.nms.ha.com. 30 IN A 10.0.0.99"},
+		Deletes: []string{"nms.ha.com. A"},
+		Adds:    []string{"nms.ha.com. 30 IN A 10.0.0.99"},
 	}
 	if err := cli.Apply(ctx, up); err == nil {
 		t.Fatal("stale leader's write should be rejected by prerequisite")
@@ -41,7 +41,7 @@ func TestStaleLeaderCannotOverwrite(t *testing.T) {
 		t.Errorf("expected precondition failure, got %v", err)
 	}
 
-	ips, err := cli.QueryA(ctx, "svc.nms.ha.com.")
+	ips, err := cli.QueryA(ctx, "nms.ha.com.")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,13 +53,13 @@ func TestStaleLeaderCannotOverwrite(t *testing.T) {
 	up2 := dnscli.Update{
 		Zone:    "nms.ha.com.",
 		Prereqs: []string{`_owner.nms.ha.com. 0 IN TXT "` + escapeTXT(newLease) + `"`},
-		Deletes: []string{"svc.nms.ha.com. A"},
-		Adds:    []string{"svc.nms.ha.com. 30 IN A 192.168.21.88"},
+		Deletes: []string{"nms.ha.com. A"},
+		Adds:    []string{"nms.ha.com. 30 IN A 192.168.21.88"},
 	}
 	if err := cli.Apply(ctx, up2); err != nil {
 		t.Fatalf("current leader write failed: %v", err)
 	}
-	ips, _ = cli.QueryA(ctx, "svc.nms.ha.com.")
+	ips, _ = cli.QueryA(ctx, "nms.ha.com.")
 	if len(ips) != 1 || ips[0] != "192.168.21.88" {
 		t.Errorf("current leader write not reflected: %v", ips)
 	}

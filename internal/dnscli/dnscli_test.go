@@ -77,10 +77,10 @@ func TestApplyBuildsCorrectUpdateMessage(t *testing.T) {
 	u := Update{
 		Zone:    "nms.ha.com.",
 		Prereqs: []string{`_owner.nms.ha.com. 0 IN TXT "192.168.21.88 1765700100 43"`},
-		Deletes: []string{"svc.nms.ha.com. A"},
+		Deletes: []string{"nms.ha.com. A"},
 		Adds: []string{
-			"svc.nms.ha.com. 30 IN A 192.168.21.88",
-			"svc.nms.ha.com. 30 IN A 192.168.1.88",
+			"nms.ha.com. 30 IN A 192.168.21.88",
+			"nms.ha.com. 30 IN A 192.168.1.88",
 		},
 	}
 
@@ -173,8 +173,8 @@ func TestApplyRecoversFromDroppedPacket(t *testing.T) {
 	err = c.Apply(context.Background(), Update{
 		Zone:    "nms.ha.com.",
 		Prereqs: []string{`_owner.nms.ha.com. 0 IN TXT "192.168.1.88 1 1"`},
-		Deletes: []string{"svc.nms.ha.com. A"},
-		Adds:    []string{"svc.nms.ha.com. 30 IN A 192.168.1.88"},
+		Deletes: []string{"nms.ha.com. A"},
+		Adds:    []string{"nms.ha.com. 30 IN A 192.168.1.88"},
 	})
 	if err != nil {
 		t.Fatalf("Apply should succeed after retry: %v", err)
@@ -182,7 +182,7 @@ func TestApplyRecoversFromDroppedPacket(t *testing.T) {
 	if got := srv.Requests(); got != 2 {
 		t.Errorf("server requests = %d, want 2", got)
 	}
-	ips, err := c.QueryA(context.Background(), "svc.nms.ha.com.")
+	ips, err := c.QueryA(context.Background(), "nms.ha.com.")
 	if err != nil || len(ips) != 1 || ips[0] != "192.168.1.88" {
 		t.Errorf("A after Apply: ips=%v err=%v", ips, err)
 	}

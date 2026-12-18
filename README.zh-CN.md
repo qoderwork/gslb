@@ -4,7 +4,7 @@
 （`192.168.1.x`）、B（`192.168.21.x`）两个站点的三台 NMS/nginx 节点，基于 DNS
 的健康门控全局负载均衡（DNS 调度层）。
 
-它让 `svc.nms.ha.com` 始终指向健康的后端。**不**碰 `nms.harman.com`
+它让 `nms.ha.com` 始终指向健康的后端。**不**碰 `nms.harman.com`
 （归 InfoScale VCS 管），不做请求级负载均衡（那是 nginx 的事），也不依赖 Ceph。
 
 名字有意取得比 `dns-update` 更宽：同一套控制循环后续可以扩展为多域名、权重、
@@ -26,7 +26,7 @@
    可达——临时方案，待有正式健康接口再替换。
 3. 用 RFC 2136 prerequisite CAS 抢占 / 续约 DNS TXT 租约 `_owner.nms.ha.com`。
    只有租约持有者继续后续步骤。
-4. 把 `svc.nms.ha.com` 的 A RRset 对齐到健康 IP：一个 UPDATE 内 `delete + add`，
+4. 把 `nms.ha.com` 的 A RRset 对齐到健康 IP：一个 UPDATE 内 `delete + add`，
    并附带租约文本的 prerequisite。幂等：集合不变不写。写完回读校验。
 
 ## 构建

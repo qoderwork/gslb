@@ -171,7 +171,7 @@ A 记录本来就是最终一致的，TTL 30s 的切换窗口对 DNS 场景足�
 
 ### 5.1 配置（存于 DNS TXT）
 
-域名规划：独立 zone `nms.ha.com`（不挂在 `harman.com` 下），服务域名 `svc.nms.ha.com`，配置与租约同区。
+域名规划：独立 zone `nms.ha.com`（不挂在 `harman.com` 下），服务域名 `nms.ha.com`，配置与租约同区。
 
 ```
 _config.nms.ha.com  TXT  "backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B"
@@ -220,16 +220,16 @@ send
 ```
 server 10.0.0.72
 prereq yxrrset _owner.nms.ha.com TXT "192.168.21.88 1765700100 43"
-update delete svc.nms.ha.com. A
-update add svc.nms.ha.com. 30 IN A 192.168.21.88
-update add svc.nms.ha.com. 30 IN A 192.168.21.99
-update add svc.nms.ha.com. 30 IN A 192.168.1.88
+update delete nms.ha.com. A
+update add nms.ha.com. 30 IN A 192.168.21.88
+update add nms.ha.com. 30 IN A 192.168.21.99
+update add nms.ha.com. 30 IN A 192.168.1.88
 send
 ```
 
 `prereq yxrrset` 的值必须是**当前持有的那份租约文本**（ leader 每 10s 续约会更新代次/时间戳，写 A 时用最新的那份）。前置条件不满足时整个 UPDATE 被拒，说明本节点已不是 owner → 立即退出本轮写入、重新参与下一轮抢锁。
 
-写完 `dig @10.0.0.72 +norecurse svc.nms.ha.com A` 回读校验，集合不一致就重试并告警。换 leader 后新 leader 立即全量重算并覆盖，收敛掉多 leader 探测时点不同带来的决策漂移。
+写完 `dig @10.0.0.72 +norecurse nms.ha.com A` 回读校验，集合不一致就重试并告警。换 leader 后新 leader 立即全量重算并覆盖，收敛掉多 leader 探测时点不同带来的决策漂移。
 
 ### 5.5 边界策略
 
@@ -380,7 +380,7 @@ service:
 dns:
   server: 10.0.0.72
   zone: nms.ha.com
-  service_name: svc.nms.ha.com
+  service_name: nms.ha.com
   key_file: /etc/gslb/ha-dns-key.key
   config_txt: _config.nms.ha.com
   owner_txt: _owner.nms.ha.com

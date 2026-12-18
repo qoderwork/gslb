@@ -6,7 +6,7 @@
 global server load balancing (the DNS scheduling layer) for the three
 NMS/nginx nodes across sites A (`192.168.1.x`) and B (`192.168.21.x`).
 
-It keeps `svc.nms.ha.com` pointing at the healthy backends. It does **not**
+It keeps `nms.ha.com` pointing at the healthy backends. It does **not**
 touch `nms.harman.com` (owned by InfoScale VCS), does not do request-level
 load balancing (that is nginx's job), and does not depend on Ceph.
 
@@ -30,7 +30,7 @@ comparison with Raft/etcd (including why no cluster is needed here).
    check until a dedicated health API exists.
 3. Try to acquire/renew a DNS TXT lease `_owner.nms.ha.com` using an RFC 2136
    prerequisite CAS. Only the lease holder proceeds.
-4. Reconcile `svc.nms.ha.com` A RRset to the healthy IPs: `delete + add` in
+4. Reconcile `nms.ha.com` A RRset to the healthy IPs: `delete + add` in
    one UPDATE, itself guarded by a prerequisite on the lease text. Idempotent:
    no write when the set is unchanged. Read-back verifies the result.
 

@@ -66,7 +66,7 @@ type ServiceConfig struct {
 type DNSConfig struct {
 	Server      string `yaml:"server"`       // host:port, e.g. 10.0.0.72:53
 	Zone        string `yaml:"zone"`         // nms.ha.com.
-	ServiceName string `yaml:"service_name"` // svc.nms.ha.com.
+	ServiceName string `yaml:"service_name"` // nms.ha.com.
 	KeyFile     string `yaml:"key_file"`     // BIND-format key file, base64 secret
 	KeyName     string `yaml:"key_name"`     // TSIG key name, trailing dot
 	ConfigTxt   string `yaml:"config_txt"`   // _config.nms.ha.com.
@@ -113,7 +113,7 @@ func Default() *Config {
 		DNS: DNSConfig{
 			Server:      "10.0.0.72:53",
 			Zone:        "nms.ha.com.",
-			ServiceName: "svc.nms.ha.com.",
+			ServiceName: "nms.ha.com.",
 			KeyFile:     "/etc/gslb/ha-dns-key.key",
 			KeyName:     "ha-dns-key.",
 			ConfigTxt:   "_config.nms.ha.com.",
