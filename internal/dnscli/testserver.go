@@ -28,6 +28,7 @@ type TestServer struct {
 	mu       sync.Mutex
 	txt      map[string][]string // name -> character strings
 	a        map[string][]string // name -> IPs
+	aTTL     map[string]uint32   // name -> TTL of last A store
 	updates  int
 	requests int // all syntactically valid requests received
 	dropNext int // ask the server to ignore the next N requests
@@ -49,6 +50,7 @@ func StartTestServer(t *testing.T, keyName, secret string) *TestServer {
 		secret: raw,
 		txt:    make(map[string][]string),
 		a:      make(map[string][]string),
+		aTTL:   make(map[string]uint32),
 	}
 	go s.serve(pc)
 	t.Cleanup(func() { _ = pc.Close() })
@@ -74,6 +76,13 @@ func (s *TestServer) UpdateCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.updates
+}
+
+// ATTL returns the TTL used by the last A store for name (0 if unknown).
+func (s *TestServer) ATTL(name string) uint32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.aTTL[ensureDot(name)]
 }
 
 // Requests returns how many requests were received so far.
@@ -241,6 +250,7 @@ func (s *TestServer) handleUpdate(req, resp *dns.Msg) {
 			case *dns.A:
 				if v.A.Addr.IsValid() {
 					s.a[name] = append(s.a[name], v.A.Addr.String())
+					s.aTTL[name] = h.TTL
 				}
 			}
 		}

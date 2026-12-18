@@ -27,6 +27,14 @@ func New(dns *dnscli.Client, zone, service, ownerTxt string, recordTTL uint32, l
 	return &Updater{dns: dns, zone: zone, service: ensureDot(service), ownerTxt: ensureDot(ownerTxt), recordTTL: recordTTL, log: log}
 }
 
+// SetRecordTTL overrides the TTL used for subsequent A writes (e.g. from the
+// shared TXT ttl= field, so one edit applies to all nodes).
+func (u *Updater) SetRecordTTL(ttl uint32) {
+	if ttl > 0 {
+		u.recordTTL = ttl
+	}
+}
+
 func ensureDot(s string) string {
 	if s == "" {
 		return s

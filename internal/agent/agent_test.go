@@ -34,7 +34,7 @@ func testConfig(serverAddr string) *config.Config {
 func TestCycleEndToEnd(t *testing.T) {
 	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
 	srv.SeedTXT("_config.nms.ha.com.",
-		"backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B")
+		"backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B ttl=45")
 
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
 	if err != nil {
@@ -61,6 +61,9 @@ func TestCycleEndToEnd(t *testing.T) {
 	}
 	if len(ips) != 3 {
 		t.Errorf("A set = %v, want 3 IPs", ips)
+	}
+	if got := srv.ATTL("svc.nms.ha.com."); got != 45 {
+		t.Errorf("A TTL = %d, want 45 from shared TXT ttl=", got)
 	}
 
 	// Second cycle: idempotent. The A set is unchanged so no new A write;

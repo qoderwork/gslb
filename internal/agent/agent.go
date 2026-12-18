@@ -81,6 +81,8 @@ func (a *Agent) Cycle(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("agent: parse shared config: %w", err)
 	}
+	// Shared TXT ttl= is authoritative so one edit applies to all nodes.
+	a.updater.SetRecordTTL(shared.RecordTTL)
 
 	// 2. Probe all candidates concurrently (hysteresis + link-failure guard).
 	pr := a.probe.CheckWithConfig(ctx, shared, a.cfg.Probe.Mode, a.cfg.Probe.HTTPPath)
