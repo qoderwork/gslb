@@ -127,7 +127,11 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	log := logx.New(cfg, os.Stderr)
+	log, closeLog, err := logx.New(cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = closeLog() }()
 	a, err := agent.New(cfg, log)
 	if err != nil {
 		return err
@@ -165,7 +169,11 @@ func cmdOnce(args []string) error {
 	if err != nil {
 		return err
 	}
-	log := logx.New(cfg, os.Stderr)
+	log, closeLog, err := logx.New(cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = closeLog() }()
 	a, err := agent.New(cfg, log)
 	if err != nil {
 		return err

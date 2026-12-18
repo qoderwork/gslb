@@ -92,6 +92,9 @@ gslb once --json                  # 跑一个决策周期（调试用）
 gslb uninstall [--purge]
 ```
 
+日志写入 `/var/log/gslb/gslb.log`，按大小自动轮转（30 MB × 10 份、保留 30 天、
+gzip）；需要同时输出到 stderr/journald 时设 `log.console: true`。
+
 ## 设计要点
 
 - **不组集群**：租约选主，无 etcd / Raft / memberlist。租约的代价与 1+2

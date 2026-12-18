@@ -94,6 +94,10 @@ gslb once --json                  # one decision cycle (debugging)
 gslb uninstall [--purge]
 ```
 
+Logs go to `/var/log/gslb/gslb.log` with size-based rotation (30 MB x 10
+backups, 30 days, gzip). Set `log.console: true` to also mirror records to
+stderr/journald.
+
 ## Design notes
 
 - **No cluster**: single writer selected by a lease; no etcd/Raft/memberlist.

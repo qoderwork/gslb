@@ -28,9 +28,27 @@ type Config struct {
 	DNS      DNSConfig      `yaml:"dns"`
 	Lease    LeaseConfig    `yaml:"lease"`
 	Probe    ProbeConfig    `yaml:"probe"`
+	Log      LogConfig      `yaml:"log"`
 	Site     string         `yaml:"site"`
 	NodeIP   string         `yaml:"node_ip"`
 	Watchdog WatchdogConfig `yaml:"watchdog"`
+}
+
+// LogConfig controls the rotating file log sink (lumberjack), mirroring ismad.
+type LogConfig struct {
+	Level   string        `yaml:"level"`   // debug | info | warn | error
+	Format  string        `yaml:"format"`  // json | console
+	Console bool          `yaml:"console"` // also mirror to stderr (journald)
+	File    LogFileConfig `yaml:"file"`
+}
+
+// LogFileConfig is the rotating file sink configuration.
+type LogFileConfig struct {
+	Path       string `yaml:"path"`
+	MaxSizeMB  int    `yaml:"max_size_mb"`
+	MaxBackups int    `yaml:"max_backups"`
+	MaxAgeDays int    `yaml:"max_age_days"`
+	Compress   bool   `yaml:"compress"`
 }
 
 // ServiceConfig mirrors ismad's service block: systemd install metadata.
@@ -120,6 +138,18 @@ func Default() *Config {
 			Port:            1443,
 			TLSInsecure:     true,
 			AcceptAnyStatus: true,
+		},
+		Log: LogConfig{
+			Level:   "info",
+			Format:  "json",
+			Console: false, // file sink already holds everything; keep journal quiet
+			File: LogFileConfig{
+				Path:       "/var/log/gslb/gslb.log",
+				MaxSizeMB:  30,
+				MaxBackups: 10,
+				MaxAgeDays: 30,
+				Compress:   true,
+			},
 		},
 		Site:     "", // operator must set; empty is rejected by Validate
 		NodeIP:   "", // operator must set; empty is rejected by Validate
@@ -249,6 +279,23 @@ func (c *Config) Validate() error {
 	}
 	if c.Probe.Port < 1 || c.Probe.Port > 65535 {
 		add("probe.port must be in 1..65535")
+	}
+
+	switch strings.ToLower(c.Log.Level) {
+	case "", "debug", "info", "warn", "error":
+	default:
+		add("log.level must be debug|info|warn|error, got %q", c.Log.Level)
+	}
+	switch strings.ToLower(c.Log.Format) {
+	case "", "json", "console", "text":
+	default:
+		add("log.format must be json or console, got %q", c.Log.Format)
+	}
+	if !c.Log.Console && c.Log.File.Path == "" {
+		add("log: no sink (log.console is false and log.file.path is empty)")
+	}
+	if c.Log.File.MaxSizeMB < 0 || c.Log.File.MaxBackups < 0 || c.Log.File.MaxAgeDays < 0 {
+		add("log.file max_size_mb/max_backups/max_age_days must be >= 0")
 	}
 
 	if c.Site == "" {

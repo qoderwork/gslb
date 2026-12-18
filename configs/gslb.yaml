@@ -2,6 +2,19 @@
 # Local per-node configuration. Shared backend candidates live in DNS TXT
 # (_config.nms.ha.com), not here.
 
+log:
+  level: info              # debug | info | warn | error
+  format: json             # json | console
+  # Mirror records to stderr (systemd journal) in addition to the rotating
+  # file sink below. Off by default: the file already holds the same records.
+  console: false
+  file:
+    path: /var/log/gslb/gslb.log
+    max_size_mb: 30
+    max_backups: 10
+    max_age_days: 30
+    compress: true
+
 service:
   user: gslb
   group: ""
