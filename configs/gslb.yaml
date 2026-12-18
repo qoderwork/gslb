@@ -26,12 +26,16 @@ service:
 
 dns:
   server: 10.0.0.72:53
+  # Domain/zone from the DNS admin; the names below derive from it when left
+  # empty: service_name -> <zone> (apex), config_txt -> _config.<zone>,
+  # owner_txt -> _owner.<zone>, key_name -> the name inside key_file.
   zone: nms.ha.com.
-  service_name: nms.ha.com.
   key_file: /etc/gslb/ha-dns-key.key
-  key_name: ha-dns-key.
-  config_txt: _config.nms.ha.com.
-  owner_txt: _owner.nms.ha.com.
+  # Optional overrides (empty = derive):
+  service_name: ""
+  config_txt: ""
+  owner_txt: ""
+  key_name: ""
   record_ttl: 30
 
 lease:

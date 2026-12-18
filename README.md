@@ -28,6 +28,11 @@ comparison with Raft/etcd (including why no cluster is needed here).
    `network_ok()`: `HEAD https://<ip>:1443/api/reportHAStatus` with TLS
    verification skipped, any HTTP response counts as reachable — a temporary
    check until a dedicated health API exists.
+   On a fresh zone the first run bootstraps `_config.<zone>` itself (local probe/TTL
+   settings + this node's `backends=<ip>@<site>` entry); other nodes add their own
+   entries and the config is merged. Only `dns.server`, `dns.zone`, `dns.key_file`,
+   `site`, `node_ip` are mandatory — `service_name`, `config_txt`, `owner_txt` and
+   `key_name` derive from the zone / key file.
 3. Try to acquire/renew a DNS TXT lease `_owner.nms.ha.com` using an RFC 2136
    prerequisite CAS. Only the lease holder proceeds.
 4. Reconcile `nms.ha.com` A RRset to the healthy IPs: `delete + add` in

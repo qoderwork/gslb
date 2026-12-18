@@ -101,3 +101,21 @@ func TestEscapeTXT(t *testing.T) {
 		t.Errorf("escapeTXT=%q", got)
 	}
 }
+
+func TestParseSharedConfigMergesBackends(t *testing.T) {
+	cfg, err := ParseSharedConfig([]string{
+		"backends=192.168.1.88@A",
+		"backends=192.168.21.88@B,192.168.21.99@B",
+		"backends=192.168.1.88@A", // duplicate
+		"ttl=30 interval=2 fail=3 ok=2 probe=https:/api/reportHAStatus:1443",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Backends) != 3 {
+		t.Fatalf("backends = %+v, want 3 merged", cfg.Backends)
+	}
+	if cfg.ProbeMode != "https" || cfg.Port != 1443 {
+		t.Errorf("probe = %s:%d", cfg.ProbeMode, cfg.Port)
+	}
+}

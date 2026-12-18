@@ -24,6 +24,10 @@
    探法沿用 `report_infoscale_status.sh` 的 `network_ok()`：
    `HEAD https://<ip>:1443/api/reportHAStatus`、跳过证书校验、任意 HTTP 响应即算
    可达——临时方案，待有正式健康接口再替换。
+   新 zone 首次运行时自动 bootstrap `_config.<zone>`（本机探针/TTL 设置 + 本节点的
+   `backends=<ip>@<site>`），其他节点各自追加自己的条目后合并。配置只需 `dns.server`、
+   `dns.zone`、`dns.key_file`、`site`、`node_ip`；`service_name`、`config_txt`、
+   `owner_txt`、`key_name` 均可留空并按 zone/key 文件自动推导。
 3. 用 RFC 2136 prerequisite CAS 抢占 / 续约 DNS TXT 租约 `_owner.nms.ha.com`。
    只有租约持有者继续后续步骤。
 4. 把 `nms.ha.com` 的 A RRset 对齐到健康 IP：一个 UPDATE 内 `delete + add`，

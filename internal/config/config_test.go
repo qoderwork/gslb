@@ -32,7 +32,6 @@ func TestParseRejectsBadValues(t *testing.T) {
 		want string
 	}{
 		{"bad server", "site: A\nnode_ip: 192.168.1.88\ndns:\n  server: noport\n", "dns.server"},
-		{"no trailing dot", "site: A\nnode_ip: 192.168.1.88\ndns:\n  zone: nms.ha.com\n", "trailing dot"},
 		{"zero ttl", "site: A\nnode_ip: 192.168.1.88\ndns:\n  record_ttl: 0\n", "record_ttl"},
 		{"bad mode", "site: A\nnode_ip: 192.168.1.88\nprobe:\n  mode: ping\n", "probe.mode"},
 		{"bad node ip", "site: A\nnode_ip: not-an-ip\n", "node_ip"},
@@ -79,5 +78,52 @@ func TestWatchdogSec(t *testing.T) {
 	cfg.Probe.Interval = 100 * time.Millisecond
 	if got := cfg.WatchdogSec(); got != 3 {
 		t.Errorf("WatchdogSec floor = %d, want 3", got)
+	}
+}
+
+func TestParseDerivesNamesFromZone(t *testing.T) {
+	cfg, err := Parse([]byte(`site: A
+node_ip: 192.168.1.88
+dns:
+  server: 10.0.0.72:53
+  zone: test.ha.com
+  key_file: /etc/gslb/x.key
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DNS.Zone != "test.ha.com." {
+		t.Errorf("zone = %q", cfg.DNS.Zone)
+	}
+	if cfg.DNS.ServiceName != "test.ha.com." {
+		t.Errorf("service_name = %q, want zone apex", cfg.DNS.ServiceName)
+	}
+	if cfg.DNS.ConfigTxt != "_config.test.ha.com." {
+		t.Errorf("config_txt = %q", cfg.DNS.ConfigTxt)
+	}
+	if cfg.DNS.OwnerTxt != "_owner.test.ha.com." {
+		t.Errorf("owner_txt = %q", cfg.DNS.OwnerTxt)
+	}
+	if cfg.DNS.KeyName != "" {
+		t.Errorf("key_name = %q, want empty (derive from key file)", cfg.DNS.KeyName)
+	}
+}
+
+func TestParseExplicitNamesOverride(t *testing.T) {
+	cfg, err := Parse([]byte(`site: A
+node_ip: 192.168.1.88
+dns:
+  zone: test.ha.com.
+  service_name: svc.test.ha.com
+  config_txt: _c.test.ha.com
+  owner_txt: _o.test.ha.com
+  key_name: mykey.
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DNS.ServiceName != "svc.test.ha.com." || cfg.DNS.ConfigTxt != "_c.test.ha.com." ||
+		cfg.DNS.OwnerTxt != "_o.test.ha.com." || cfg.DNS.KeyName != "mykey." {
+		t.Errorf("explicit names not kept: %+v", cfg.DNS)
 	}
 }

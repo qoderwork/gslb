@@ -63,7 +63,21 @@ func ParseSharedConfig(stringsIn []string) (*SharedConfig, error) {
 				if err != nil {
 					return nil, err
 				}
-				cfg.Backends = list
+				// Multiple backends= records (one per self-registered node)
+				// are merged; a later entry for the same IP updates its site.
+				for _, cand := range list {
+					found := false
+					for i := range cfg.Backends {
+						if cfg.Backends[i].IP == cand.IP {
+							cfg.Backends[i].Site = cand.Site
+							found = true
+							break
+						}
+					}
+					if !found {
+						cfg.Backends = append(cfg.Backends, cand)
+					}
+				}
 				seenBackends = true
 			case "ttl":
 				n, err := strconv.Atoi(val)

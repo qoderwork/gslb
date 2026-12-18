@@ -100,8 +100,10 @@ type WatchdogConfig struct {
 }
 
 // Default returns a usable configuration with safe, conservative values.
+// Derived DNS names (service_name/config_txt/owner_txt) are filled from the
+// zone by derive().
 func Default() *Config {
-	return &Config{
+	cfg := &Config{
 		Service: ServiceConfig{
 			User:       DefaultUser,
 			BinaryPath: "/usr/local/bin/gslb",
@@ -111,14 +113,10 @@ func Default() *Config {
 			UnitName:   DefaultUnitName,
 		},
 		DNS: DNSConfig{
-			Server:      "10.0.0.72:53",
-			Zone:        "nms.ha.com.",
-			ServiceName: "nms.ha.com.",
-			KeyFile:     "/etc/gslb/ha-dns-key.key",
-			KeyName:     "ha-dns-key.",
-			ConfigTxt:   "_config.nms.ha.com.",
-			OwnerTxt:    "_owner.nms.ha.com.",
-			RecordTTL:   30,
+			Server:    "10.0.0.72:53",
+			Zone:      "nms.ha.com.",
+			KeyFile:   "/etc/gslb/ha-dns-key.key",
+			RecordTTL: 30,
 		},
 		Lease: LeaseConfig{
 			TTL:           30 * time.Second,
@@ -155,6 +153,37 @@ func Default() *Config {
 		NodeIP:   "", // operator must set; empty is rejected by Validate
 		Watchdog: WatchdogConfig{Enabled: true},
 	}
+	cfg.derive()
+	return cfg
+}
+
+// derive fills omitted DNS names from dns.zone so a customer environment only
+// needs the key file + domain (+ server): service_name defaults to the zone
+// apex, config_txt to _config.<zone>, owner_txt to _owner.<zone>. A missing
+// trailing dot is tolerated and added. key_name stays empty when unset, which
+// means "use the key name found inside the key file".
+func (c *Config) derive() {
+	c.DNS.Zone = ensureFQDN(c.DNS.Zone)
+	if c.DNS.ServiceName == "" {
+		c.DNS.ServiceName = c.DNS.Zone
+	}
+	c.DNS.ServiceName = ensureFQDN(c.DNS.ServiceName)
+	if c.DNS.ConfigTxt == "" && c.DNS.Zone != "" {
+		c.DNS.ConfigTxt = "_config." + c.DNS.Zone
+	}
+	c.DNS.ConfigTxt = ensureFQDN(c.DNS.ConfigTxt)
+	if c.DNS.OwnerTxt == "" && c.DNS.Zone != "" {
+		c.DNS.OwnerTxt = "_owner." + c.DNS.Zone
+	}
+	c.DNS.OwnerTxt = ensureFQDN(c.DNS.OwnerTxt)
+	c.DNS.KeyName = ensureFQDN(c.DNS.KeyName)
+}
+
+func ensureFQDN(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.TrimSuffix(s, ".") + "."
 }
 
 // LoadFile reads path and returns a validated config.
@@ -172,6 +201,28 @@ func Parse(b []byte) (*Config, error) {
 	if err := yaml.Unmarshal(b, cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
+	// If the YAML sets dns.zone but omits the names derived from it, re-derive
+	// them from the new zone instead of keeping Default()'s nms.ha.com values.
+	var raw struct {
+		DNS struct {
+			Zone        *string `yaml:"zone"`
+			ServiceName *string `yaml:"service_name"`
+			ConfigTxt   *string `yaml:"config_txt"`
+			OwnerTxt    *string `yaml:"owner_txt"`
+		} `yaml:"dns"`
+	}
+	if err := yaml.Unmarshal(b, &raw); err == nil && raw.DNS.Zone != nil {
+		if raw.DNS.ServiceName == nil {
+			cfg.DNS.ServiceName = ""
+		}
+		if raw.DNS.ConfigTxt == nil {
+			cfg.DNS.ConfigTxt = ""
+		}
+		if raw.DNS.OwnerTxt == nil {
+			cfg.DNS.OwnerTxt = ""
+		}
+	}
+	cfg.derive()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -214,7 +265,6 @@ func (c *Config) Validate() error {
 		"dns.zone":         c.DNS.Zone,
 		"dns.service_name": c.DNS.ServiceName,
 		"dns.key_file":     c.DNS.KeyFile,
-		"dns.key_name":     c.DNS.KeyName,
 		"dns.config_txt":   c.DNS.ConfigTxt,
 		"dns.owner_txt":    c.DNS.OwnerTxt,
 	} {

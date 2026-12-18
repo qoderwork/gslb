@@ -252,7 +252,19 @@ func (s *TestServer) handleUpdate(req, resp *dns.Msg) {
 		case dns.ClassINET:
 			switch v := rr.(type) {
 			case *dns.TXT:
-				s.txt[name] = append([]string{}, v.Txt...)
+				// TXT RRset: add records, keep identical values once.
+				for _, val := range v.Txt {
+					dup := false
+					for _, ex := range s.txt[name] {
+						if ex == val {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						s.txt[name] = append(s.txt[name], val)
+					}
+				}
 			case *dns.A:
 				if v.A.Addr.IsValid() {
 					s.a[name] = append(s.a[name], v.A.Addr.String())

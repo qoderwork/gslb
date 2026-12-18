@@ -43,8 +43,8 @@ const defaultAttempts = 3
 //
 // We only need the key name and the base64 secret.
 func New(server, keyName, keyFile string, timeout time.Duration) (*Client, error) {
-	if server == "" || keyName == "" || keyFile == "" {
-		return nil, errors.New("dnscli: server, keyName and keyFile are required")
+	if server == "" || keyFile == "" {
+		return nil, errors.New("dnscli: server and keyFile are required")
 	}
 	if timeout <= 0 {
 		timeout = 2 * time.Second
@@ -53,10 +53,15 @@ func New(server, keyName, keyFile string, timeout time.Duration) (*Client, error
 	if err != nil {
 		return nil, err
 	}
-	// The configured key name must match the key file, otherwise the server
-	// will reject the signature (TSIG name is part of the MAC).
-	if !strings.EqualFold(ensureDot(name), ensureDot(keyName)) {
-		return nil, fmt.Errorf("dnscli: key name mismatch: config=%q file=%q", keyName, name)
+	// keyName may be omitted: then the name inside the key file is used.
+	// When set it must match the key file, otherwise the server rejects the
+	// signature (TSIG name is part of the MAC).
+	effective := name
+	if keyName != "" {
+		if !strings.EqualFold(ensureDot(name), ensureDot(keyName)) {
+			return nil, fmt.Errorf("dnscli: key name mismatch: config=%q file=%q", keyName, name)
+		}
+		effective = keyName
 	}
 	raw, err := base64.StdEncoding.DecodeString(secret)
 	if err != nil {
@@ -67,7 +72,7 @@ func New(server, keyName, keyFile string, timeout time.Duration) (*Client, error
 	}
 	return &Client{
 		server:   server,
-		keyName:  ensureDot(keyName),
+		keyName:  ensureDot(effective),
 		signer:   dns.HmacTSIG{Secret: raw},
 		timeout:  timeout,
 		attempts: defaultAttempts,

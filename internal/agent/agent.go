@@ -70,16 +70,74 @@ func NewWithClient(cfg *config.Config, dnsClient *dnscli.Client, log *slog.Logge
 	return &Agent{cfg: cfg, dns: dnsClient, probe: chk, lease: leaseMgr, updater: up, log: log}
 }
 
+// readSharedConfig loads the shared config from DNS TXT. On first run (TXT
+// missing or empty) it bootstraps the record with this node's own backend
+// entry and the local probe/TTL settings, then re-reads.
+func (a *Agent) readSharedConfig(ctx context.Context) (*updater.SharedConfig, error) {
+	txt, err := a.dns.QueryTXT(ctx, a.cfg.DNS.ConfigTxt)
+	if err == nil {
+		if len(txt.Strings) > 0 {
+			shared, perr := updater.ParseSharedConfig(txt.Strings)
+			if perr != nil {
+				return nil, fmt.Errorf("agent: parse shared config: %w", perr)
+			}
+			return shared, nil
+		}
+	} else if !dnscli.IsNXDomain(err) {
+		return nil, fmt.Errorf("agent: read config TXT: %w", err)
+	}
+
+	if berr := a.bootstrapSharedConfig(ctx); berr != nil {
+		return nil, fmt.Errorf("agent: bootstrap config TXT: %w", berr)
+	}
+	txt, err = a.dns.QueryTXT(ctx, a.cfg.DNS.ConfigTxt)
+	if err != nil {
+		return nil, fmt.Errorf("agent: read config TXT: %w", err)
+	}
+	shared, perr := updater.ParseSharedConfig(txt.Strings)
+	if perr != nil {
+		return nil, fmt.Errorf("agent: parse shared config: %w", perr)
+	}
+	return shared, nil
+}
+
+// bootstrapSharedConfig registers this node in the shared config TXT on first
+// run: a settings record derived from the local config plus backends=<ip>@<site>.
+// Other nodes register the same way; identical records collapse in DNS and
+// backends= entries are merged by ParseSharedConfig.
+func (a *Agent) bootstrapSharedConfig(ctx context.Context) error {
+	p := a.cfg.Probe
+	interval := int(p.Interval.Seconds())
+	if interval < 1 {
+		interval = 1
+	}
+	probeSpec := fmt.Sprintf("%s:%s:%d", p.Mode, p.HTTPPath, p.Port)
+	if p.Mode == "tcp" {
+		probeSpec = fmt.Sprintf("tcp::%d", p.Port)
+	}
+	settings := fmt.Sprintf("ttl=%d interval=%d fail=%d ok=%d probe=%s",
+		a.cfg.DNS.RecordTTL, interval, p.FailThreshold, p.OKThreshold, probeSpec)
+	self := fmt.Sprintf("backends=%s@%s", a.cfg.NodeIP, a.cfg.Site)
+	up := dnscli.Update{
+		Zone: a.cfg.DNS.Zone,
+		Adds: []string{
+			fmt.Sprintf(`%s 300 IN TXT "%s"`, a.cfg.DNS.ConfigTxt, settings),
+			fmt.Sprintf(`%s 300 IN TXT "%s"`, a.cfg.DNS.ConfigTxt, self),
+		},
+	}
+	if err := a.dns.Apply(ctx, up); err != nil {
+		return err
+	}
+	a.log.Info("agent: bootstrapped shared config TXT", "settings", settings, "self", self)
+	return nil
+}
+
 // Cycle performs one full decision round.
 func (a *Agent) Cycle(ctx context.Context) error {
 	// 1. Read shared config from DNS TXT (single source of truth for backends).
-	txt, err := a.dns.QueryTXT(ctx, a.cfg.DNS.ConfigTxt)
+	shared, err := a.readSharedConfig(ctx)
 	if err != nil {
-		return fmt.Errorf("agent: read config TXT: %w", err)
-	}
-	shared, err := updater.ParseSharedConfig(txt.Strings)
-	if err != nil {
-		return fmt.Errorf("agent: parse shared config: %w", err)
+		return err
 	}
 	// Shared TXT ttl= is authoritative so one edit applies to all nodes.
 	a.updater.SetRecordTTL(shared.RecordTTL)

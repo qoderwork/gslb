@@ -155,3 +155,47 @@ func TestAllDownDeletesARecord(t *testing.T) {
 		t.Fatalf("expected NXDOMAIN after cleanup, got %v", err)
 	}
 }
+
+// TestBootstrapOnFirstRun: with an empty zone the agent writes its own
+// settings + backend entry into _config.<zone> and proceeds to write A.
+func TestBootstrapOnFirstRun(t *testing.T) {
+	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(srv.Addr)
+	cfg.Probe.FailThreshold = 1
+	cfg.Probe.OKThreshold = 1
+	a := NewWithClient(cfg, cli, quietLog())
+	a.probe.SetCheckFn(func(_ context.Context, _ string, _ int, _ string, _ string) (bool, error) {
+		return true, nil
+	})
+
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("first cycle: %v", err)
+	}
+	txt, err := cli.QueryTXT(context.Background(), cfg.DNS.ConfigTxt)
+	if err != nil {
+		t.Fatalf("config TXT not created: %v", err)
+	}
+	joined := strings.Join(txt.Strings, " ")
+	if !strings.Contains(joined, "backends=192.168.1.88@A") {
+		t.Errorf("bootstrap TXT missing self backend: %q", joined)
+	}
+	if !strings.Contains(joined, "probe=") || !strings.Contains(joined, "ttl=") {
+		t.Errorf("bootstrap TXT missing settings: %q", joined)
+	}
+	ips, err := cli.QueryA(context.Background(), cfg.DNS.ServiceName)
+	if err != nil || len(ips) != 1 || ips[0] != "192.168.1.88" {
+		t.Errorf("A after bootstrap: ips=%v err=%v", ips, err)
+	}
+	// second cycle must not add duplicate TXT records
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("second cycle: %v", err)
+	}
+	txt2, _ := cli.QueryTXT(context.Background(), cfg.DNS.ConfigTxt)
+	if len(txt2.Strings) != len(txt.Strings) {
+		t.Errorf("second cycle duplicated TXT records: %v -> %v", txt.Strings, txt2.Strings)
+	}
+}
