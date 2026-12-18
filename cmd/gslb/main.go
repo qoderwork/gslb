@@ -118,6 +118,11 @@ func load(path string) (*config.Config, error) {
 	return config.LoadFile(path)
 }
 
+func newDNSClient(cfg *config.Config) (*dnscli.Client, error) {
+	return dnscli.NewWithOptions(cfg.DNS.Server, cfg.DNS.KeyName, cfg.DNS.KeyFile,
+		cfg.DNS.Key, cfg.DNS.Algorithm, 2*time.Second)
+}
+
 func cmdRun(args []string) error {
 	fs, path := newFlags("run")
 	if err := fs.Parse(args); err != nil {
@@ -136,6 +141,7 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
+	a.WatchConfig(*path)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -199,7 +205,7 @@ func cmdCheck(args []string) error {
 	if err != nil {
 		return err
 	}
-	c, err := dnscli.New(cfg.DNS.Server, cfg.DNS.KeyName, cfg.DNS.KeyFile, 2*time.Second)
+	c, err := newDNSClient(cfg)
 	if err != nil {
 		return err
 	}
@@ -225,7 +231,7 @@ func cmdConfigShow(args []string) error {
 	if err != nil {
 		return err
 	}
-	c, err := dnscli.New(cfg.DNS.Server, cfg.DNS.KeyName, cfg.DNS.KeyFile, 2*time.Second)
+	c, err := newDNSClient(cfg)
 	if err != nil {
 		return err
 	}
@@ -270,7 +276,7 @@ func cmdSetConfig(args []string) error {
 	if err != nil {
 		return err
 	}
-	c, err := dnscli.New(cfg.DNS.Server, cfg.DNS.KeyName, cfg.DNS.KeyFile, 2*time.Second)
+	c, err := newDNSClient(cfg)
 	if err != nil {
 		return err
 	}
@@ -342,7 +348,13 @@ func cmdValidate(args []string) error {
 	if err != nil {
 		return err
 	}
+	c, err := newDNSClient(cfg)
+	if err != nil {
+		return fmt.Errorf("TSIG key invalid: %w", err)
+	}
+	name, alg := c.KeyInfo()
 	fmt.Printf("config OK: %s (server=%s zone=%s user=%s site=%s node=%s)\n",
 		*path, cfg.DNS.Server, cfg.DNS.Zone, cfg.Service.User, cfg.Site, cfg.NodeIP)
+	fmt.Printf("TSIG OK: name=%s algorithm=%s\n", name, alg)
 	return nil
 }

@@ -109,6 +109,35 @@ dns:
 	}
 }
 
+func TestParseInlineKeyReplacesDefaultKeyFile(t *testing.T) {
+	cfg, err := Parse([]byte(`site: A
+node_ip: 192.168.1.88
+dns:
+  zone: test.ha.com.
+  key: hmac-sha512:ha-dns-key.:dGVzdC1zZWNyZXQ=
+  algorithm: hmac-sha512
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DNS.KeyFile != "" || cfg.DNS.Key == "" || cfg.DNS.Algorithm != "hmac-sha512" {
+		t.Errorf("inline key not applied: file=%q key=%q alg=%q", cfg.DNS.KeyFile, cfg.DNS.Key, cfg.DNS.Algorithm)
+	}
+}
+
+func TestParseRejectsBothKeySources(t *testing.T) {
+	_, err := Parse([]byte(`site: A
+node_ip: 192.168.1.88
+dns:
+  zone: test.ha.com.
+  key_file: /etc/gslb/x.key
+  key: hmac-sha256:ha-dns-key.:dGVzdC1zZWNyZXQ=
+`))
+	if err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Errorf("expected mutual exclusion error, got %v", err)
+	}
+}
+
 func TestParseExplicitNamesOverride(t *testing.T) {
 	cfg, err := Parse([]byte(`site: A
 node_ip: 192.168.1.88

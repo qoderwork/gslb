@@ -69,6 +69,27 @@ scp root@10.0.0.72:/opt/jingc/bind9/config/ha-dns-key.key /tmp/
 sudo install -o root -g gslb -m 0640 /tmp/ha-dns-key.key /etc/gslb/ha-dns-key.key
 ```
 
+### TSIG 算法与 key 格式
+
+签名算法从 key 文件里的 `algorithm` 行读取；底层 `codeberg.org/miekg/dns` v2
+只支持 `hmac-sha1`、`hmac-sha224`、`hmac-sha256`、`hmac-sha384`、`hmac-sha512`
+五种（主流是 sha256/384/512），`hmac-md5` 已废弃且库不再支持——配了会明确报错，
+**不会静默回退到 sha256**。算法必须与 DNS 服务端一致，否则签名会被判 `BADSIG`。
+
+key 文件的三种给法：
+
+| 形态 | 配置 |
+|---|---|
+| 标准 BIND key 文件（推荐） | `dns.key_file: /etc/gslb/ha-dns-key.key`，内含 `key "x." { algorithm hmac-sha512; secret "…"; };` |
+| 只有 secret 的 key 文件 | `dns.key_file` + `dns.key_name`（必填）+ `dns.algorithm`（不填默认 hmac-sha256） |
+| `nsupdate -y` 风格内联 | `dns.key: "hmac-sha512:ha-dns-key.:BASE64=="`，此时不要设 `dns.key_file`；也接受 `ha-dns-key.:BASE64==` 或裸 base64（后两者需配 `dns.key_name`） |
+
+`dns.algorithm` 只在 secret-only 场景下用于补齐算法；若 key 文件已带 `algorithm`
+且两处不一致，启动会直接报 mismatch。算法名大小写、末尾点都容忍（BIND 的
+`hmac-sha512` 与库常量 `hmac-sha512.` 等价）。`gslb validate-config` 会打印解析出的
+key name / algorithm，可用于上线前核对。内联 key 是明文写在配置里的，生产优先用
+key 文件。
+
 ## 每台 VM 安装
 
 ```bash
@@ -98,6 +119,12 @@ gslb uninstall [--purge]
 
 日志写入 `/var/log/gslb/gslb.log`，按大小自动轮转（30 MB × 10 份、保留 30 天、
 gzip）；需要同时输出到 stderr/journald 时设 `log.console: true`。
+
+本地 YAML **不热加载**：程序启动时读一次，运行中每轮只检查文件的 mtime/size，
+发现变化会打一条 `local config changed on disk; restart gslb to apply` 告警
+（只打一次）。改完配置请先 `gslb validate-config`，再 `systemctl restart gslb`；
+重启会先释放租约，其他节点无需等租约 TTL。需要热调整的是共享策略——写在
+`_config.<zone>` TXT 里（`gslb set-config`），下一轮探测即生效。
 
 ## 设计要点
 

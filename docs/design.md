@@ -265,8 +265,8 @@ send
 | prerequisite CAS（`yxrrset`/`nxrrset`） | RR 进 `Answer`，`ClassANY`/`ClassNONE` + `TTL=0`；响应看 `Msg.Rcode` | ✅ `RcodeYXRrset=7` / `RcodeNXRrset=8` / `RcodeYXDomain=6` |
 | delete + add A / add TXT | `dns.New("name ttl IN A ip")` → `Ns`；delete 用 `ClassNONE`+`TTL=0` | ✅ 多条 RR 同一报文，原子发送 |
 | 查询配置/租约/A（`+norecurse`） | `dns.NewMsg(name, type)` + `RecursionDesired=false` | ✅ TXT/A 查询均正常 Pack |
-| TSIG HMAC-SHA256 签名 | 预置 `m.Pseudo = []RR{dns.NewTSIG(key, HmacSHA256, 0)}` → `dns.TSIGSign(m, HmacTSIG{Secret}, &opt)` | ✅ 签名成功；响应用 `TSIGVerify(m, signer, &TSIGOption{RequestMAC})` 校验 |
-| BIND key 文件读取 | **无 `ReadKeyFile` 便捷方法**，需自行解析 base64 secret 构造 `HmacTSIG` | ✅ 已验证 base64 解码 → signer 构造可行 |
+| TSIG HMAC 签名 | 预置 `m.Pseudo = []RR{dns.NewTSIG(key, algorithm, 0)}` → `dns.TSIGSign(m, HmacTSIG{Secret}, &opt)`；算法取自 key 文件（默认 hmac-sha256） | ✅ 五种 HMAC 均做过签名/校验回环测试；响应用 `TSIGVerify(m, signer, &TSIGOption{RequestMAC})` 校验 |
+| BIND key 文件读取 | **无 `ReadKeyFile` 便捷方法**，需自行解析 name/algorithm/base64 secret 构造 `HmacTSIG` | ✅ 支持标准 BIND key 文件、仅 secret 文件、`nsupdate -y` 内联三种形态；`hmac-md5` 库不支持，明确拒绝 |
 
 **V2 与 v1 的关键差异（写码时注意）**：
 

@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"time"
 
@@ -27,12 +28,52 @@ type Agent struct {
 	lease   *lease.Manager
 	updater *updater.Updater
 	log     *slog.Logger
+
+	// configWatch only reports local YAML drift. Local config is intentionally
+	// not hot-reloaded: identity fields (key, site, node_ip, zone) must be
+	// switched atomically via a graceful restart.
+	configWatch *configWatch
+}
+
+// configWatch records the on-disk signature of the local YAML at startup.
+type configWatch struct {
+	path   string
+	sig    string
+	warned bool
+}
+
+func newConfigWatch(path string) *configWatch {
+	return &configWatch{path: path, sig: configSignature(path)}
+}
+
+// check warns once when the local YAML changed on disk. It never applies the
+// new config: an operator must validate and restart to get an atomic switch.
+func (w *configWatch) check(log *slog.Logger) {
+	if w == nil || w.warned || w.path == "" || log == nil {
+		return
+	}
+	cur := configSignature(w.path)
+	if cur == "" || cur == w.sig { // unreadable or unchanged: nothing to report
+		return
+	}
+	w.warned = true
+	log.Warn("agent: local config changed on disk; restart gslb to apply",
+		"path", w.path)
+}
+
+func configSignature(path string) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d/%d", fi.ModTime().UnixNano(), fi.Size())
 }
 
 // New wires the agent from a validated local config.
 func New(cfg *config.Config, log *slog.Logger) (*Agent, error) {
-	dnsClient, err := dnscli.New(
-		cfg.DNS.Server, cfg.DNS.KeyName, cfg.DNS.KeyFile, 2*time.Second,
+	dnsClient, err := dnscli.NewWithOptions(
+		cfg.DNS.Server, cfg.DNS.KeyName, cfg.DNS.KeyFile, cfg.DNS.Key,
+		cfg.DNS.Algorithm, 2*time.Second,
 	)
 	if err != nil {
 		return nil, err
@@ -65,6 +106,14 @@ func NewWithClient(cfg *config.Config, dnsClient *dnscli.Client, log *slog.Logge
 	up := updater.New(dnsClient, cfg.DNS.Zone, cfg.DNS.ServiceName, cfg.DNS.OwnerTxt,
 		cfg.DNS.RecordTTL, log)
 	return &Agent{cfg: cfg, dns: dnsClient, probe: chk, lease: leaseMgr, updater: up, log: log}
+}
+
+// WatchConfig enables the "changed on disk, restart required" warning. It is
+// opt-in so injected test agents keep their current behaviour.
+func (a *Agent) WatchConfig(path string) {
+	if path != "" {
+		a.configWatch = newConfigWatch(path)
+	}
 }
 
 // readSharedConfig loads the shared config from DNS TXT. Each node ensures it
@@ -160,6 +209,9 @@ func (a *Agent) settingsTXT() string {
 
 // Cycle performs one full decision round.
 func (a *Agent) Cycle(ctx context.Context) error {
+	// Report (but do not apply) changes to the local YAML on disk.
+	a.configWatch.check(a.log)
+
 	// 1. Read shared config from DNS TXT (single source of truth for backends).
 	shared, err := a.readSharedConfig(ctx)
 	if err != nil {

@@ -71,6 +71,28 @@ scp root@10.0.0.72:/opt/jingc/bind9/config/ha-dns-key.key /tmp/
 sudo install -o root -g gslb -m 0640 /tmp/ha-dns-key.key /etc/gslb/ha-dns-key.key
 ```
 
+### TSIG algorithms and key formats
+
+The signing algorithm is read from the `algorithm` line of the key file. The
+underlying `codeberg.org/miekg/dns` v2 can only sign with `hmac-sha1`,
+`hmac-sha224`, `hmac-sha256`, `hmac-sha384` and `hmac-sha512` (sha256/384/512
+are the mainstream choices). `hmac-md5` is deprecated and unsupported by the
+library: it is rejected with an explicit error, never silently downgraded to
+sha256. The algorithm must match the server's key or the update gets `BADSIG`.
+
+| Key form | Configuration |
+|---|---|
+| Standard BIND key file (recommended) | `dns.key_file: /etc/gslb/ha-dns-key.key` containing `key "x." { algorithm hmac-sha512; secret "…"; };` |
+| Secret-only file | `dns.key_file` + `dns.key_name` (required) + `dns.algorithm` (optional, defaults to hmac-sha256) |
+| `nsupdate -y` style inline | `dns.key: "hmac-sha512:ha-dns-key.:BASE64=="`, with no `dns.key_file`; `ha-dns-key.:BASE64==` and bare base64 also work (the latter two need `dns.key_name`) |
+
+`dns.algorithm` is only a fallback for secret-only keys. If the key file also
+states an algorithm and the two disagree, startup fails with a mismatch error.
+Case and a trailing dot are ignored (`hmac-sha512` == `hmac-sha512.`). Run
+`gslb validate-config` to see the resolved key name and algorithm before
+rollout. Inline keys are stored in clear text in the config file, so prefer a
+key file in production.
+
 ## Install on each VM
 
 ```bash
@@ -102,6 +124,14 @@ gslb uninstall [--purge]
 Logs go to `/var/log/gslb/gslb.log` with size-based rotation (30 MB x 10
 backups, 30 days, gzip). Set `log.console: true` to also mirror records to
 stderr/journald.
+
+The local YAML is **not hot-reloaded**: it is read once at startup. Each cycle
+only stats the file and logs a one-time
+`local config changed on disk; restart gslb to apply` warning when its mtime
+or size changes. After editing, run `gslb validate-config` and then
+`systemctl restart gslb`; the restart releases the lease first so peers do not
+wait out the lease TTL. Settings that need frequent changes belong in the
+shared TXT (`gslb set-config`) and take effect on the next cycle.
 
 ## Design notes
 

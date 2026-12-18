@@ -1,9 +1,12 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -245,5 +248,30 @@ func TestSelfRegisterMultiNode(t *testing.T) {
 	txt2, _ := cli.QueryTXT(context.Background(), a1.cfg.DNS.ConfigTxt)
 	if len(txt2.Strings) != len(txt.Strings) {
 		t.Errorf("duplicate entries: %v -> %v", txt.Strings, txt2.Strings)
+	}
+}
+
+func TestConfigWatchWarnsOnceOnDrift(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gslb.yaml")
+	if err := os.WriteFile(path, []byte("site: A\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := newConfigWatch(path)
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+
+	w.check(log)
+	if strings.Contains(buf.String(), "config changed") {
+		t.Fatalf("unexpected warning for unchanged file: %s", buf.String())
+	}
+
+	future := time.Now().Add(2 * time.Hour)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatal(err)
+	}
+	w.check(log)
+	w.check(log)
+	if got := strings.Count(buf.String(), "local config changed on disk"); got != 1 {
+		t.Errorf("warning count = %d, want 1: %s", got, buf.String())
 	}
 }

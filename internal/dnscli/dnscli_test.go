@@ -31,12 +31,98 @@ key "ha-dns-key." {
     secret "dGVzdC1zZWNyZXQ=";
 };
 `)
-	name, secret, err := parseKeyFile("/fake.key")
+	name, secret, alg, err := parseKeyFile("/fake.key")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if name != "ha-dns-key." || secret != testSecret {
-		t.Errorf("name=%q secret=%q", name, secret)
+	if name != "ha-dns-key." || secret != testSecret || alg != "hmac-sha256" {
+		t.Errorf("name=%q secret=%q algorithm=%q", name, secret, alg)
+	}
+}
+
+func TestNormalizeAlgorithm(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", dns.HmacSHA256},
+		{"hmac-sha256", dns.HmacSHA256},
+		{"HMAC-SHA512.", dns.HmacSHA512},
+		{" hmac-sha384 ", dns.HmacSHA384},
+		{"hmac-sha1", dns.HmacSHA1},
+		{"hmac-sha224", dns.HmacSHA224},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeAlgorithm(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("NormalizeAlgorithm(%q) = %q, %v; want %q", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"hmac-md5", "md5", "rsa-sha256", "hmac-sha3-256"} {
+		if got, err := NormalizeAlgorithm(bad); err == nil {
+			t.Errorf("NormalizeAlgorithm(%q) = %q, want error", bad, got)
+		}
+	}
+}
+
+func TestResolveKeyFormats(t *testing.T) {
+	const name = "ha-dns-key."
+	cases := []struct {
+		name, keyName, file, inline, algorithm string
+		wantAlg                                string
+	}{
+		{"bind file", name, `key "ha-dns-key." { algorithm hmac-sha512; secret "dGVzdC1zZWNyZXQ="; };`, "", "", dns.HmacSHA512},
+		{"secret only file + name + algorithm", name, `secret "dGVzdC1zZWNyZXQ=";`, "", "hmac-sha384", dns.HmacSHA384},
+		{"nsupdate -y", name, "", "hmac-sha256:ha-dns-key.:dGVzdC1zZWNyZXQ=", "", dns.HmacSHA256},
+		{"inline name only", name, "", "ha-dns-key.:dGVzdC1zZWNyZXQ=", "hmac-sha224", dns.HmacSHA224},
+		{"bare secret", name, "", testSecret, "hmac-sha1", dns.HmacSHA1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.file != "" {
+				withFakeKeyFile(t, tc.file)
+			}
+			key, err := ResolveKey(tc.keyName, tc.file, tc.inline, tc.algorithm)
+			if err != nil {
+				t.Fatalf("ResolveKey: %v", err)
+			}
+			if key.Name != name || key.Algorithm != tc.wantAlg || string(key.Secret) != "test-secret" {
+				t.Errorf("key = %q/%q/%q", key.Name, key.Algorithm, key.Secret)
+			}
+		})
+	}
+}
+
+func TestResolveKeyRejectsConflict(t *testing.T) {
+	withFakeKeyFile(t, `key "ha-dns-key." { algorithm hmac-sha256; secret "dGVzdC1zZWNyZXQ="; };`)
+	if _, err := ResolveKey("ha-dns-key.", "/fake.key", "", "hmac-sha512"); err == nil || !strings.Contains(err.Error(), "mismatch") {
+		t.Errorf("expected algorithm mismatch, got %v", err)
+	}
+	if _, err := ResolveKey("ha-dns-key.", "/fake.key", testSecret, ""); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Errorf("expected mutually exclusive error, got %v", err)
+	}
+}
+
+// Each HMAC the library supports must actually round-trip through a signed
+// query; the fake authoritative server mirrors the request algorithm.
+func TestAllSupportedAlgorithmsSignAndVerify(t *testing.T) {
+	srv := StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A")
+	for _, alg := range SupportedAlgorithms {
+		t.Run(strings.TrimSuffix(alg, "."), func(t *testing.T) {
+			c, err := NewWithSecretAlgorithm(srv.Addr, "ha-dns-key.", testSecret, alg, 1500*time.Millisecond)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotName, gotAlg := c.KeyInfo()
+			if gotName != "ha-dns-key." || gotAlg != alg {
+				t.Fatalf("KeyInfo = %q/%q", gotName, gotAlg)
+			}
+			res, err := c.QueryTXT(context.Background(), "_config.nms.ha.com.")
+			if err != nil {
+				t.Fatalf("QueryTXT with %s: %v", alg, err)
+			}
+			if len(res.Strings) != 1 || !strings.Contains(res.Strings[0], "backends=") {
+				t.Errorf("unexpected TXT: %v", res.Strings)
+			}
+		})
 	}
 }
 
@@ -59,8 +145,9 @@ func TestNewReadsRealFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if c.keyName != "ha-dns-key." {
-		t.Errorf("keyName=%q", c.keyName)
+	name, alg := c.KeyInfo()
+	if name != "ha-dns-key." || alg != dns.HmacSHA256 {
+		t.Errorf("key = %q/%q", name, alg)
 	}
 }
 

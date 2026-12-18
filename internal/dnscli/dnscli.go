@@ -1,7 +1,8 @@
 // Package dnscli wraps codeberg.org/miekg/dns v2 for the operations gslb needs:
 //   - read TXT (shared config + lease) with +norecurse against the authoritative server
 //   - RFC 2136 UPDATE with prerequisite CAS (nxrrset / yxrrset)
-//   - TSIG (HMAC-SHA256) signing and response verification
+//   - TSIG signing and response verification (HMAC-SHA1/224/256/384/512,
+//     algorithm taken from the key)
 //
 // v2 differs from v1 in three important ways we handle here:
 //   - Client.Exchange(ctx, ...) does NOT sign automatically; we call TSIGSign explicitly
@@ -15,87 +16,250 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
 	"codeberg.org/miekg/dns"
 )
 
+// Key is a resolved TSIG identity: name, algorithm and decoded secret.
+// The algorithm is the one the underlying library can actually sign with;
+// see SupportedAlgorithms.
+type Key struct {
+	Name      string // FQDN with trailing dot
+	Algorithm string // e.g. "hmac-sha256." (library canonical form)
+	Secret    []byte
+}
+
+// SupportedAlgorithms is the hard ceiling imposed by codeberg.org/miekg/dns
+// v2's HmacTSIG signer. It switches on the TSIG RR algorithm and only knows
+// these five hashes. hmac-md5 is deliberately absent: the library deprecated
+// it and modern BIND disables it by default.
+var SupportedAlgorithms = []string{
+	dns.HmacSHA1, dns.HmacSHA224, dns.HmacSHA256, dns.HmacSHA384, dns.HmacSHA512,
+}
+
+// NormalizeAlgorithm accepts BIND spellings (with/without trailing dot,
+// any case) and returns the library's canonical value. An empty value means
+// the historical default, hmac-sha256.
+func NormalizeAlgorithm(raw string) (string, error) {
+	a := strings.ToLower(strings.TrimSpace(raw))
+	a = strings.TrimSuffix(a, ".")
+	if a == "" {
+		return dns.HmacSHA256, nil
+	}
+	if a == "hmac-md5" || a == "hmac-md5.sig-alg.reg.int" {
+		return "", fmt.Errorf("dnscli: TSIG algorithm %q is deprecated and not supported by the DNS library (supported: %s)", raw, strings.Join(SupportedAlgorithms, ", "))
+	}
+	for _, alg := range SupportedAlgorithms {
+		if a == strings.TrimSuffix(alg, ".") {
+			return alg, nil
+		}
+	}
+	return "", fmt.Errorf("dnscli: unsupported TSIG algorithm %q (supported: %s)", raw, strings.Join(SupportedAlgorithms, ", "))
+}
+
 // Client talks to one authoritative DNS server with a TSIG identity.
 type Client struct {
-	server   string // host:port
-	keyName  string // FQDN with trailing dot
-	signer   dns.TSIGSigner
-	timeout  time.Duration
-	attempts int
+	server    string // host:port
+	keyName   string // FQDN with trailing dot
+	algorithm string // canonical TSIG algorithm name
+	signer    dns.TSIGSigner
+	timeout   time.Duration
+	attempts  int
 }
 
 // defaultAttempts is the total number of UDP sends per operation (initial +
 // 2 retries), mirroring nsupdate's default UDP retry behaviour.
 const defaultAttempts = 3
 
-// New builds a Client. keyFile is a BIND-format key file:
+// New builds a Client from a BIND-format key file:
 //
 //	key "ha-dns-key." {
 //	    algorithm hmac-sha256;
 //	    secret "BASE64==";
 //	};
 //
-// We only need the key name and the base64 secret.
+// algorithm is optional in the file and defaults to hmac-sha256.
 func New(server, keyName, keyFile string, timeout time.Duration) (*Client, error) {
-	if server == "" || keyFile == "" {
-		return nil, errors.New("dnscli: server and keyFile are required")
-	}
-	if timeout <= 0 {
-		timeout = 2 * time.Second
-	}
-	name, secret, err := parseKeyFile(keyFile)
+	return NewWithAlgorithm(server, keyName, keyFile, "", timeout)
+}
+
+// NewWithAlgorithm is New plus an explicit algorithm. The explicit value is
+// needed for secret-only key files and must agree with the file when both
+// specify one (a silent override would only produce BADSIG at runtime).
+func NewWithAlgorithm(server, keyName, keyFile, algorithm string, timeout time.Duration) (*Client, error) {
+	key, err := ResolveKey(keyName, keyFile, "", algorithm)
 	if err != nil {
 		return nil, err
 	}
-	// keyName may be omitted: then the name inside the key file is used.
-	// When set it must match the key file, otherwise the server rejects the
-	// signature (TSIG name is part of the MAC).
-	effective := name
-	if keyName != "" {
-		if !strings.EqualFold(ensureDot(name), ensureDot(keyName)) {
-			return nil, fmt.Errorf("dnscli: key name mismatch: config=%q file=%q", keyName, name)
-		}
-		effective = keyName
-	}
-	raw, err := base64.StdEncoding.DecodeString(secret)
-	if err != nil {
-		return nil, fmt.Errorf("dnscli: decode key secret: %w", err)
-	}
-	if len(raw) == 0 {
-		return nil, errors.New("dnscli: empty key secret")
-	}
-	return &Client{
-		server:   server,
-		keyName:  ensureDot(effective),
-		signer:   dns.HmacTSIG{Secret: raw},
-		timeout:  timeout,
-		attempts: defaultAttempts,
-	}, nil
+	return NewFromKey(server, key, timeout)
 }
 
-// NewWithSecret builds a Client from an in-memory secret. Used by tests and
-// by callers that obtain the key from another source.
-func NewWithSecret(server, keyName, secret string, timeout time.Duration) (*Client, error) {
+// NewWithOptions is the single entry point for config-driven construction:
+// exactly one of keyFile and inline should be set.
+func NewWithOptions(server, keyName, keyFile, inline, algorithm string, timeout time.Duration) (*Client, error) {
+	key, err := ResolveKey(keyName, keyFile, inline, algorithm)
+	if err != nil {
+		return nil, err
+	}
+	return NewFromKey(server, key, timeout)
+}
+
+// NewInline builds a Client from an nsupdate -y style key:
+// "hmac-sha256:keyname:BASE64==". "keyname:BASE64==" and a bare base64
+// secret (name from keyName, algorithm from the override) are also accepted.
+func NewInline(server, inline, algorithm string, timeout time.Duration) (*Client, error) {
+	key, err := ResolveKey("", "", inline, algorithm)
+	if err != nil {
+		return nil, err
+	}
+	return NewFromKey(server, key, timeout)
+}
+
+// NewFromKey builds a Client from an already resolved key.
+func NewFromKey(server string, key *Key, timeout time.Duration) (*Client, error) {
+	if server == "" || key == nil {
+		return nil, errors.New("dnscli: server and key are required")
+	}
+	if key.Name == "" || len(key.Secret) == 0 {
+		return nil, errors.New("dnscli: key name and secret are required")
+	}
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
-	raw, err := base64.StdEncoding.DecodeString(secret)
-	if err != nil {
-		return nil, fmt.Errorf("dnscli: decode secret: %w", err)
-	}
 	return &Client{
-		server:   server,
-		keyName:  ensureDot(keyName),
-		signer:   dns.HmacTSIG{Secret: raw},
-		timeout:  timeout,
-		attempts: defaultAttempts,
+		server:    server,
+		keyName:   ensureDot(key.Name),
+		algorithm: key.Algorithm,
+		signer:    dns.HmacTSIG{Secret: key.Secret},
+		timeout:   timeout,
+		attempts:  defaultAttempts,
 	}, nil
+}
+
+// NewWithSecret builds a Client from an in-memory base64 secret, using the
+// historical default algorithm hmac-sha256. Used by tests and by callers
+// that obtain the key from another source.
+func NewWithSecret(server, keyName, secret string, timeout time.Duration) (*Client, error) {
+	return NewWithSecretAlgorithm(server, keyName, secret, "", timeout)
+}
+
+// NewWithSecretAlgorithm is NewWithSecret with an explicit algorithm.
+func NewWithSecretAlgorithm(server, keyName, secret, algorithm string, timeout time.Duration) (*Client, error) {
+	key, err := ResolveKey(keyName, "", secret, algorithm)
+	if err != nil {
+		return nil, err
+	}
+	return NewFromKey(server, key, timeout)
+}
+
+// KeyInfo returns the resolved TSIG identity for diagnostics. It never
+// exposes the secret.
+func (c *Client) KeyInfo() (name, algorithm string) {
+	return c.keyName, c.algorithm
+}
+
+// ResolveKey turns any supported key representation into a Key. Exactly one
+// of keyFile and inline may be set. keyName fills in a missing name; when a
+// name is present in both places they must agree, otherwise the server would
+// reject the signature.
+func ResolveKey(keyName, keyFile, inline, algorithm string) (*Key, error) {
+	var name, secret, fileAlg string
+	var err error
+	switch {
+	case keyFile != "" && inline != "":
+		return nil, errors.New("dnscli: key_file and key are mutually exclusive")
+	case keyFile != "":
+		name, secret, fileAlg, err = parseKeyFile(keyFile)
+		if err != nil {
+			return nil, err
+		}
+	case inline != "":
+		name, secret, fileAlg, err = parseInlineKey(inline)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, errors.New("dnscli: key_file or key is required")
+	}
+	if name == "" {
+		name = keyName
+	}
+	if name == "" {
+		return nil, errors.New("dnscli: TSIG key name is required (file/inline/key_name)")
+	}
+	if keyName != "" && !strings.EqualFold(ensureDot(name), ensureDot(keyName)) {
+		return nil, fmt.Errorf("dnscli: key name mismatch: config=%q key=%q", keyName, name)
+	}
+	if algorithm != "" && fileAlg != "" {
+		a, errA := NormalizeAlgorithm(algorithm)
+		f, errF := NormalizeAlgorithm(fileAlg)
+		if errA != nil {
+			return nil, errA
+		}
+		if errF != nil {
+			return nil, errF
+		}
+		if a != f {
+			return nil, fmt.Errorf("dnscli: TSIG algorithm mismatch: config=%q key=%q", algorithm, fileAlg)
+		}
+	}
+	chosen := algorithm
+	if chosen == "" {
+		chosen = fileAlg
+	}
+	alg, err := NormalizeAlgorithm(chosen)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := decodeSecret(secret)
+	if err != nil {
+		return nil, err
+	}
+	return &Key{Name: ensureDot(name), Algorithm: alg, Secret: raw}, nil
+}
+
+// parseInlineKey accepts the nsupdate -y form "alg:name:base64" plus the
+// shorter "name:base64" / bare base64 forms.
+func parseInlineKey(inline string) (name, secret, algorithm string, err error) {
+	parts := strings.SplitN(strings.TrimSpace(inline), ":", 3)
+	switch len(parts) {
+	case 3:
+		algorithm, name, secret = parts[0], parts[1], parts[2]
+	case 2:
+		// "alg:base64" (name comes from key_name) vs "name:base64".
+		if _, aerr := NormalizeAlgorithm(parts[0]); aerr == nil {
+			algorithm, secret = parts[0], parts[1]
+		} else {
+			name, secret = parts[0], parts[1]
+		}
+	case 1:
+		secret = parts[0]
+	}
+	secret = strings.TrimSpace(secret)
+	if secret == "" {
+		return "", "", "", errors.New("dnscli: inline key has no secret")
+	}
+	return name, secret, algorithm, nil
+}
+
+// decodeSecret tolerates whitespace and both padded/unpadded base64, which
+// covers secrets copied out of web forms as well as BIND key files.
+func decodeSecret(secret string) ([]byte, error) {
+	s := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, secret)
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+		if raw, err := enc.DecodeString(s); err == nil && len(raw) > 0 {
+			return raw, nil
+		}
+	}
+	return nil, errors.New("dnscli: key secret is not valid base64 or is empty")
 }
 
 func ensureDot(s string) string {
@@ -171,38 +335,35 @@ func (c *Client) roundTrip(ctx context.Context, build func() (*dns.Msg, string, 
 	return nil, lastErr
 }
 
-// parseKeyFile extracts the key name and base64 secret from a BIND key file.
-// Tolerates whitespace, single/double quotes and commented lines.
-func parseKeyFile(path string) (name, secret string, err error) {
+// parseKeyFile extracts the key name, algorithm and base64 secret from a
+// BIND key file. Tolerates whitespace, single/double quotes and comments.
+// A secret-only file (no key/algorithm clause) is accepted: name comes from
+// key_name and algorithm from the explicit override or the sha256 default.
+func parseKeyFile(path string) (name, secret, algorithm string, err error) {
 	b, err := readFile(path)
 	if err != nil {
-		return "", "", fmt.Errorf("dnscli: read key file %s: %w", path, err)
+		return "", "", "", fmt.Errorf("dnscli: read key file %s: %w", path, err)
 	}
 	s := string(b)
-	// Strip line comments (naive but sufficient: BIND key files have no # in secret).
+	// Strip # comments. Base64 never contains '#', so this is safe.
 	if i := strings.Index(s, "#"); i >= 0 {
 		s = s[:i]
 	}
-	// key "name." { ... };
-	if i := strings.Index(s, "key"); i >= 0 {
-		rest := strings.TrimSpace(s[i+3:])
-		rest = strings.TrimPrefix(rest, `"`)
-		if j := strings.Index(rest, `"`); j >= 0 {
-			name = rest[:j]
+	// Field patterns tolerate single/double quotes and whitespace.
+	field := func(label string) string {
+		re := regexp.MustCompile(`(?i)(?:^|[;{\s])` + label + `\s+["']?([^"'\s;]+)`)
+		if m := re.FindStringSubmatch(s); len(m) == 2 {
+			return m[1]
 		}
+		return ""
 	}
-	// secret "BASE64==";
-	if i := strings.Index(s, "secret"); i >= 0 {
-		rest := strings.TrimSpace(s[i+6:])
-		rest = strings.TrimPrefix(rest, `"`)
-		if j := strings.Index(rest, `"`); j >= 0 {
-			secret = rest[:j]
-		}
+	name = field("key")
+	algorithm = field("algorithm")
+	secret = field("secret")
+	if secret == "" {
+		return "", "", "", fmt.Errorf("dnscli: key file %s missing secret", path)
 	}
-	if name == "" || secret == "" {
-		return "", "", fmt.Errorf("dnscli: key file %s missing name or secret", path)
-	}
-	return name, secret, nil
+	return name, secret, algorithm, nil
 }
 
 // readFile is a var so tests can inject a fake key file without touching disk.
@@ -316,7 +477,7 @@ func (c *Client) Apply(ctx context.Context, u Update) error {
 // sign TSIG-signs m and returns the request MAC (needed for response MAC
 // chaining per RFC 8945). V2 requires a TSIG RR pre-placed in Msg.Pseudo.
 func (c *Client) sign(m *dns.Msg) string {
-	m.Pseudo = []dns.RR{dns.NewTSIG(c.keyName, dns.HmacSHA256, 0)}
+	m.Pseudo = []dns.RR{dns.NewTSIG(c.keyName, c.algorithm, 0)}
 	opt := &dns.TSIGOption{}
 	if err := dns.TSIGSign(m, c.signer, opt); err != nil {
 		// All inputs are constructed here; failure implies a programming error.

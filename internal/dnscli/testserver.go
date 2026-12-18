@@ -139,9 +139,10 @@ func (s *TestServer) handle(req *dns.Msg) *dns.Msg {
 
 	// Authenticate via TSIG when present (all our messages are signed).
 	var reqMAC string
-	var tsigName string
+	var tsigName, tsigAlg string
 	if t := isTSIG(req); t != nil {
 		tsigName = t.Hdr.Name
+		tsigAlg = t.Algorithm
 		opt := &dns.TSIGOption{}
 		if err := dns.TSIGVerify(req, dns.HmacTSIG{Secret: s.secret}, opt); err != nil {
 			fmt.Printf("[testserver] TSIGVerify failed: %v\n", err)
@@ -159,7 +160,7 @@ func (s *TestServer) handle(req *dns.Msg) *dns.Msg {
 
 	// Sign the response with the same key (TSIG chain).
 	if tsigName != "" {
-		resp.Pseudo = []dns.RR{dns.NewTSIG(tsigName, dns.HmacSHA256, 0)}
+		resp.Pseudo = []dns.RR{dns.NewTSIG(tsigName, tsigAlg, 0)}
 		_ = dns.TSIGSign(resp, dns.HmacTSIG{Secret: s.secret}, &dns.TSIGOption{RequestMAC: reqMAC})
 	}
 	return resp

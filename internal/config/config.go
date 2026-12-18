@@ -68,7 +68,9 @@ type DNSConfig struct {
 	Zone        string `yaml:"zone"`         // nms.ha.com.
 	ServiceName string `yaml:"service_name"` // nms.ha.com.
 	KeyFile     string `yaml:"key_file"`     // BIND-format key file, base64 secret
+	Key         string `yaml:"key"`          // inline TSIG key: "alg:name:base64" (alternative to key_file)
 	KeyName     string `yaml:"key_name"`     // TSIG key name, trailing dot
+	Algorithm   string `yaml:"algorithm"`    // override/supply TSIG algorithm, e.g. hmac-sha512
 	ConfigTxt   string `yaml:"config_txt"`   // _config.nms.ha.com.
 	OwnerTxt    string `yaml:"owner_txt"`    // _owner.nms.ha.com.
 	RecordTTL   uint32 `yaml:"record_ttl"`   // A-record TTL in seconds
@@ -209,17 +211,26 @@ func Parse(b []byte) (*Config, error) {
 			ServiceName *string `yaml:"service_name"`
 			ConfigTxt   *string `yaml:"config_txt"`
 			OwnerTxt    *string `yaml:"owner_txt"`
+			Key         *string `yaml:"key"`
+			KeyFile     *string `yaml:"key_file"`
 		} `yaml:"dns"`
 	}
-	if err := yaml.Unmarshal(b, &raw); err == nil && raw.DNS.Zone != nil {
-		if raw.DNS.ServiceName == nil {
-			cfg.DNS.ServiceName = ""
+	if err := yaml.Unmarshal(b, &raw); err == nil {
+		if raw.DNS.Zone != nil {
+			if raw.DNS.ServiceName == nil {
+				cfg.DNS.ServiceName = ""
+			}
+			if raw.DNS.ConfigTxt == nil {
+				cfg.DNS.ConfigTxt = ""
+			}
+			if raw.DNS.OwnerTxt == nil {
+				cfg.DNS.OwnerTxt = ""
+			}
 		}
-		if raw.DNS.ConfigTxt == nil {
-			cfg.DNS.ConfigTxt = ""
-		}
-		if raw.DNS.OwnerTxt == nil {
-			cfg.DNS.OwnerTxt = ""
+		// Default() carries a key_file for the standard deployment; an inline
+		// key must explicitly replace it rather than collide with it.
+		if raw.DNS.Key != nil && raw.DNS.KeyFile == nil {
+			cfg.DNS.KeyFile = ""
 		}
 	}
 	cfg.derive()
@@ -264,13 +275,18 @@ func (c *Config) Validate() error {
 	for name, v := range map[string]string{
 		"dns.zone":         c.DNS.Zone,
 		"dns.service_name": c.DNS.ServiceName,
-		"dns.key_file":     c.DNS.KeyFile,
 		"dns.config_txt":   c.DNS.ConfigTxt,
 		"dns.owner_txt":    c.DNS.OwnerTxt,
 	} {
 		if v == "" {
 			add("%s must not be empty", name)
 		}
+	}
+	switch {
+	case c.DNS.KeyFile == "" && c.DNS.Key == "":
+		add("one of dns.key_file or dns.key must be set")
+	case c.DNS.KeyFile != "" && c.DNS.Key != "":
+		add("dns.key_file and dns.key are mutually exclusive")
 	}
 	for name, v := range map[string]string{
 		"dns.zone":         c.DNS.Zone,

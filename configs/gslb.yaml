@@ -1,6 +1,7 @@
 # gslb - health-gated dynamic DNS updater (lightweight GSLB).
-# Local per-node configuration. Shared backend candidates live in DNS TXT
-# (_config.nms.ha.com), not here.
+# Local per-node configuration, read once at startup (no hot reload): after
+# editing, run `gslb validate-config` and `systemctl restart gslb`.
+# Shared backend candidates live in DNS TXT (_config.nms.ha.com), not here.
 
 log:
   level: info              # debug | info | warn | error
@@ -30,7 +31,13 @@ dns:
   # empty: service_name -> <zone> (apex), config_txt -> _config.<zone>,
   # owner_txt -> _owner.<zone>, key_name -> the name inside key_file.
   zone: nms.ha.com.
+  # TSIG key source. Use either key_file (BIND format, preferred) or key
+  # (nsupdate -y style "alg:name:base64"), never both. The algorithm is read
+  # from the key file; set the override only for a secret-only key file.
+  # Supported: hmac-sha1/sha224/sha256/sha384/sha512 (sha256 is the default).
   key_file: /etc/gslb/ha-dns-key.key
+  key: ""
+  algorithm: ""
   # Optional overrides (empty = derive):
   service_name: ""
   config_txt: ""
