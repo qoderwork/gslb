@@ -199,3 +199,51 @@ func TestBootstrapOnFirstRun(t *testing.T) {
 		t.Errorf("second cycle duplicated TXT records: %v -> %v", txt.Strings, txt2.Strings)
 	}
 }
+
+// TestSelfRegisterMultiNode: on a fresh zone every node adds its own backends
+// entry (even if another node already created the TXT), so all nodes appear.
+func TestSelfRegisterMultiNode(t *testing.T) {
+	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(ip, site string) *Agent {
+		cfg := testConfig(srv.Addr)
+		cfg.NodeIP = ip
+		cfg.Site = site
+		cfg.Probe.FailThreshold = 1
+		cfg.Probe.OKThreshold = 1
+		a := NewWithClient(cfg, cli, quietLog())
+		a.probe.SetCheckFn(func(_ context.Context, _ string, _ int, _ string, _ string) (bool, error) {
+			return true, nil
+		})
+		return a
+	}
+	a1 := mk("192.168.1.88", "A")
+	a2 := mk("192.168.21.88", "B")
+	if err := a1.Cycle(context.Background()); err != nil {
+		t.Fatalf("node1 cycle: %v", err)
+	}
+	if err := a2.Cycle(context.Background()); err != nil {
+		t.Fatalf("node2 cycle: %v", err)
+	}
+	txt, err := cli.QueryTXT(context.Background(), a1.cfg.DNS.ConfigTxt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(txt.Strings, " ")
+	for _, want := range []string{"backends=192.168.1.88@A", "backends=192.168.21.88@B", "probe="} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("config TXT missing %q: %q", want, joined)
+		}
+	}
+	// second cycle of node1 must not duplicate its entry
+	if err := a1.Cycle(context.Background()); err != nil {
+		t.Fatalf("node1 second cycle: %v", err)
+	}
+	txt2, _ := cli.QueryTXT(context.Background(), a1.cfg.DNS.ConfigTxt)
+	if len(txt2.Strings) != len(txt.Strings) {
+		t.Errorf("duplicate entries: %v -> %v", txt.Strings, txt2.Strings)
+	}
+}
