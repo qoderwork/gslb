@@ -54,16 +54,14 @@ probe:
   timeout: 1s
   fail_threshold: 3
   ok_threshold: 2
-  # Default check mirrors report_infoscale_status.sh network_ok():
-  # curl -k -I https://<ip>:1443/api/reportHAStatus
-  # any HTTP response (not a transport error) counts as reachable.
-  # Replace with a proper health API when one exists.
+  # Nginx health API: curl -k https://<ip>:1443/nginxHealth -> "OK" (HTTP 200).
+  # TLS cert check is skipped like curl -k; only 2xx/3xx counts as healthy.
   mode: https              # http | https | tcp
-  http_path: /api/reportHAStatus
-  http_method: HEAD        # GET | HEAD
+  http_path: /nginxHealth
+  http_method: GET         # GET | HEAD
   port: 1443
   tls_insecure: true       # skip TLS cert verification (curl -k)
-  accept_any_status: true  # any HTTP response means reachable
+  accept_any_status: false # require a success HTTP status from the health API
 
 # This node's identity. site is used for link-failure misjudgement guard;
 # node_ip must match one of the candidates in the shared TXT config.

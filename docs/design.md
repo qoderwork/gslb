@@ -175,7 +175,7 @@ A 记录本来就是最终一致的，TTL 30s 的切换窗口对 DNS 场景足�
 
 ```
 _config.nms.ha.com  TXT  "backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B"
-                       TXT  "ttl=30 interval=2 fail=3 ok=2 probe=https:/api/reportHAStatus:1443"
+                       TXT  "ttl=30 interval=2 fail=3 ok=2 probe=https:/nginxHealth:1443"
 ```
 
 每个候选带站点标记（`@A` / `@B`），供就近性分组和「链路 down 误判」判定使用；未标注时按 IP 网段自动推断（`192.168.1.x` → A，`192.168.21.x` → B）。
@@ -185,7 +185,7 @@ _config.nms.ha.com  TXT  "backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@
 
 ### 5.2 健康检查
 
-- 每 2s 探测全部候选（HTTP(S) 或 TCP）。**当前默认**沿用 `report_infoscale_status.sh` 的 `network_ok()`：`HEAD https://<ip>:1443/api/reportHAStatus`、`tls_insecure`（类似 `curl -k`）、**任意 HTTP 响应即算可达**（`accept_any_status`，含 405/4xx/5xx）；不跟随 redirect；待有正式健康接口后再替换
+- 每 2s 探测全部候选（HTTP(S) 或 TCP）。默认使用 nginx 健康接口：`GET https://<ip>:1443/nginxHealth`（返回 `OK`）、`tls_insecure`（类似 `curl -k`）、**只有 2xx/3xx 算可达**（`accept_any_status: false`）；不跟随 redirect。
 - 连续 3 次失败判 down，连续 2 次成功判 up（滞回，避免抖动）
 - 得到「健康 IP 集合」，与配置顺序无关
 - **跨站点误判防护**：若某站点全部候选同时失败，且本站点候选正常，则先判为「站点间链路故障」而非「服务全挂」——保留该站点 IP 在 A 记录里（并告警），避免因专线抖动把远端全部摘除。判定依据：同站点全 down + 跨站探测延迟突增/超时模式一致。
@@ -391,11 +391,11 @@ probe:
   fail_threshold: 3
   ok_threshold: 2
   mode: https              # http | https | tcp
-  http_path: /api/reportHAStatus
-  http_method: HEAD        # GET | HEAD
+  http_path: /nginxHealth
+  http_method: GET         # GET | HEAD
   port: 1443
   tls_insecure: true       # skip TLS verify (curl -k)
-  accept_any_status: true  # any HTTP response means reachable
+  accept_any_status: false # require success status from health API
 
 site: A               # 本节点所属站点；用于本地探测优先与链路故障判定
 node_ip: 192.168.1.88
@@ -432,7 +432,7 @@ sudo /usr/local/bin/gslb config-show  # 读当前 TXT 配置和 A 记录
 ## 九、待确认项
 
 1. 新 zone `nms.ha.com` + 独立 TSIG key 在 10.0.0.72 上配置（`scripts/bind-setup.sh`，待现场执行）；客户端解析可达性（直连 / 委派 / forward）按现场确认。
-2. 健康检查端点：当前临时用 `HEAD https://<ip>:1443/api/reportHAStatus`（任意 HTTP 响应即算可达，同 `network_ok()`）；有正式健康接口后替换 `probe.mode/http_path/http_method/accept_any_status`。
+2. 健康检查端点：已使用 nginx 健康接口 `GET https://<ip>:1443/nginxHealth`（返回 `OK`、HTTP 200，仅 2xx/3xx 算可达），不再依赖临时 `reportHAStatus`。
 3. 配置入口用 `gslb --set-config`，还是对接你们现有配置中心？
 4. 后端 IP 固定吗？固定就写 TXT；若会动态变化，需补充发现机制。
 5. **就近性策略**：三个候选跨 A/B 两站点，是全局 RR（更简单、可能跨站访问）还是分站点解析（A 站客户端只拿 A 站 IP，需 view/ACL 或拆分域名）？

@@ -107,7 +107,7 @@ func TestParseSharedConfigMergesBackends(t *testing.T) {
 		"backends=192.168.1.88@A",
 		"backends=192.168.21.88@B,192.168.21.99@B",
 		"backends=192.168.1.88@A", // duplicate
-		"ttl=30 interval=2 fail=3 ok=2 probe=https:/api/reportHAStatus:1443",
+		"ttl=30 interval=2 fail=3 ok=2 probe=https:/nginxHealth:1443",
 	})
 	if err != nil {
 		t.Fatal(err)

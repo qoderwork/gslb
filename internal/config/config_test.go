@@ -20,6 +20,9 @@ func TestParseMinimalFillsDefaults(t *testing.T) {
 	if cfg.Probe.Interval != 2*time.Second {
 		t.Errorf("probe.interval = %s, want 2s", cfg.Probe.Interval)
 	}
+	if cfg.Probe.HTTPPath != "/nginxHealth" || cfg.Probe.HTTPMethod != "GET" || cfg.Probe.AcceptAnyStatus {
+		t.Errorf("probe defaults = %s/%s accept_any=%v", cfg.Probe.HTTPPath, cfg.Probe.HTTPMethod, cfg.Probe.AcceptAnyStatus)
+	}
 	if cfg.Service.User != DefaultUser {
 		t.Errorf("service.user = %q, want %q", cfg.Service.User, DefaultUser)
 	}

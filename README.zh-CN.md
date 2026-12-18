@@ -20,10 +20,9 @@
 1. 从 DNS TXT `_config.nms.ha.com` 读共享后端配置
    （`backends=IP@SITE,...`、TTL、探测阈值）。改一处，三节点生效。
 2. 并发探测**全部**候选（HTTP(S) 或 TCP），带滞回与跨站点链路故障防护
-   （远端站点整体不可达、而本站点健康时，按链路断处理而非服务全挂）。当前默认
-   探法沿用 `report_infoscale_status.sh` 的 `network_ok()`：
-   `HEAD https://<ip>:1443/api/reportHAStatus`、跳过证书校验、任意 HTTP 响应即算
-   可达——临时方案，待有正式健康接口再替换。
+   （远端站点整体不可达、而本站点健康时，按链路断处理而非服务全挂）。默认
+   探法使用 nginx 健康接口：`GET https://<ip>:1443/nginxHealth`，跳过证书校验
+   （类似 `curl -k`），只把 2xx/3xx 当作可达，返回 `OK`。
    新 zone 首次运行时自动 bootstrap `_config.<zone>`（本机探针/TTL 设置 + 本节点的
    `backends=<ip>@<site>`），其他节点各自追加自己的条目后合并。配置只需 `dns.server`、
    `dns.zone`、`dns.key_file`、`site`、`node_ip`；`service_name`、`config_txt`、
@@ -112,7 +111,7 @@ gslb validate-config --config /etc/gslb/gslb.yaml
 gslb check                        # DNS / key / 共享配置自检
 gslb config-show                  # 查看当前共享配置 + A 集合
 gslb set-config --backends '192.168.1.88@A,192.168.21.88@B,192.168.21.99@B' \
-                  --ttl 30 --interval 2 --fail 3 --ok 2 --probe https:/api/reportHAStatus:1443
+                  --ttl 30 --interval 2 --fail 3 --ok 2 --probe https:/nginxHealth:1443
 gslb once --json                  # 跑一个决策周期（调试用）
 gslb uninstall [--purge]
 ```

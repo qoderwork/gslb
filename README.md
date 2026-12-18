@@ -24,10 +24,9 @@ comparison with Raft/etcd (including why no cluster is needed here).
 2. Probe **all** candidates concurrently (HTTP(S) or TCP), with hysteresis
    and a cross-site link-failure guard (a whole remote site being unreachable
    while the local site is healthy is treated as a link cut, not a service
-   outage). The default probe mirrors `report_infoscale_status.sh`'s
-   `network_ok()`: `HEAD https://<ip>:1443/api/reportHAStatus` with TLS
-   verification skipped, any HTTP response counts as reachable — a temporary
-   check until a dedicated health API exists.
+   outage). The default probe uses the nginx health API:
+   `GET https://<ip>:1443/nginxHealth` with TLS verification skipped (like
+   `curl -k`); only a 2xx/3xx response (body `OK`) counts as reachable.
    On a fresh zone the first run bootstraps `_config.<zone>` itself (local probe/TTL
    settings + this node's `backends=<ip>@<site>` entry); other nodes add their own
    entries and the config is merged. Only `dns.server`, `dns.zone`, `dns.key_file`,
@@ -116,7 +115,7 @@ gslb validate-config --config /etc/gslb/gslb.yaml
 gslb check                        # DNS/key/shared-config health
 gslb config-show                  # current shared config + A set
 gslb set-config --backends '192.168.1.88@A,192.168.21.88@B,192.168.21.99@B' \
-                  --ttl 30 --interval 2 --fail 3 --ok 2 --probe https:/api/reportHAStatus:1443
+                  --ttl 30 --interval 2 --fail 3 --ok 2 --probe https:/nginxHealth:1443
 gslb once --json                  # one decision cycle (debugging)
 gslb uninstall [--purge]
 ```

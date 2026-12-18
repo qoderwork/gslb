@@ -129,15 +129,14 @@ func Default() *Config {
 			Timeout:       1 * time.Second,
 			FailThreshold: 3,
 			OKThreshold:   2,
-			// Default check mirrors report_infoscale_status.sh network_ok():
-			// curl -k -I https://<host>:1443/api/reportHAStatus, any HTTP
-			// response means reachable. Replace when a real health API exists.
+			// Health API provided by the nginx layer: curl -k
+			// https://<host>:1443/nginxHealth returns "OK" with HTTP 200.
 			Mode:            "https",
-			HTTPPath:        "/api/reportHAStatus",
-			HTTPMethod:      "HEAD",
+			HTTPPath:        "/nginxHealth",
+			HTTPMethod:      "GET",
 			Port:            1443,
 			TLSInsecure:     true,
-			AcceptAnyStatus: true,
+			AcceptAnyStatus: false, // require a 2xx/3xx from the health API
 		},
 		Log: LogConfig{
 			Level:   "info",
