@@ -107,7 +107,7 @@ stderr/journald.
 - **Split-brain**: two locks — lease claim CAS (§5.3) and lease prerequisite on
   every A write (§5.4). `TestStaleLeaderCannotOverwrite` proves a stale leader
   cannot overwrite the successor's record.
-- **All-backends-down**: the A RRset is left as-is (last known good), never deleted.
+- **All-backends-down**: the A RRset is deleted so clients fail fast (no stale IPs); it is re-created once backends recover.
 - **Transport**: classic DNS over UDP. Each query/UPDATE makes up to 3 attempts
   inside its timeout budget (same idea as `nsupdate`'s default UDP retry), so
   one lost datagram does not fail a cycle. Server RCODEs and TSIG failures are

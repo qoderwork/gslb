@@ -124,3 +124,34 @@ func TestSingleWriterAcrossNodes(t *testing.T) {
 		t.Errorf("unexpected lease owner: %q", ownerIP)
 	}
 }
+
+// TestAllDownDeletesARecord verifies that when every backend is unhealthy the
+// A RRset is removed (clients fail fast) rather than left stale.
+func TestAllDownDeletesARecord(t *testing.T) {
+	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B")
+	srv.SeedA("svc.nms.ha.com.", "192.168.1.88", "192.168.21.88", "192.168.21.99")
+
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(srv.Addr)
+	cfg.Probe.FailThreshold = 1
+	cfg.Probe.OKThreshold = 1
+	a := NewWithClient(cfg, cli, quietLog())
+	a.probe.SetCheckFn(func(_ context.Context, _ string, _ int, _ string, _ string) (bool, error) {
+		return false, io.ErrUnexpectedEOF
+	})
+
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	ips, err := cli.QueryA(context.Background(), "svc.nms.ha.com.")
+	if err == nil {
+		t.Fatalf("expected A record to be deleted, got %v", ips)
+	}
+	if !dnscli.IsNXDomain(err) {
+		t.Fatalf("expected NXDOMAIN after cleanup, got %v", err)
+	}
+}

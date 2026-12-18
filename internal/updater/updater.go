@@ -4,7 +4,6 @@ package updater
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -55,29 +54,58 @@ type Result struct {
 // is placed as a prerequisite so a stale leader cannot overwrite a newer
 // leader's A record. Callers must pass a currently-held lease.
 //
-// allDownKeepLast: when healthyIPs is empty we do NOT delete the record; the
-// last known set stays published (see plan §5.5). We achieve that by simply
-// skipping the write, so the previous A RRset remains authoritative until TTL.
+// When healthyIPs is empty (all backends down) the A RRset is deleted so
+// clients fail fast instead of hitting stale addresses; a later cycle writes
+// the set again once backends recover.
 func (u *Updater) Apply(ctx context.Context, healthyIPs []string, leaseText string) (Result, error) {
 	target := normalize(healthyIPs)
 	res := Result{Target: target}
 
-	if len(target) == 0 {
-		res.Reason = "no healthy backends; keeping last known A set"
-		u.log.Warn("updater: all backends down, keeping last known A set")
-		return res, nil
-	}
-
 	current, err := u.dns.QueryA(ctx, u.service)
 	if err != nil {
 		// A missing record (NXDOMAIN) is fine: treat current as empty.
-		var re *dnscli.RcodeError
-		if !(errors.As(err, &re) && re.Rcode == 3) {
+		if !dnscli.IsNXDomain(err) {
 			return res, fmt.Errorf("updater: read current A: %w", err)
 		}
 		current = nil
 	}
-	if equalSet(normalize(current), target) {
+	curNorm := normalize(current)
+
+	if len(target) == 0 {
+		if len(curNorm) == 0 {
+			res.Reason = "no healthy backends; A set already empty"
+			return res, nil
+		}
+		u.log.Warn("updater: all backends down, deleting A set", "from", curNorm)
+		up := dnscli.Update{
+			Zone:    u.zone,
+			Prereqs: []string{fmt.Sprintf(`%s 0 IN TXT "%s"`, u.ownerTxt, escapeTXT(leaseText))},
+			Deletes: []string{u.service + " A"},
+		}
+		if err := u.dns.Apply(ctx, up); err != nil {
+			if dnscli.IsPreconditionFailure(err) {
+				res.Reason = "lost lease before delete; will retry next cycle"
+				u.log.Warn("updater: lease prerequisite failed", "err", err)
+				return res, nil
+			}
+			return res, fmt.Errorf("updater: delete A: %w", err)
+		}
+		got, err := u.dns.QueryA(ctx, u.service)
+		if err != nil {
+			if !dnscli.IsNXDomain(err) {
+				return res, fmt.Errorf("updater: verify delete: %w", err)
+			}
+			got = nil
+		}
+		if len(normalize(got)) != 0 {
+			return res, fmt.Errorf("updater: verify delete failed: still %v", got)
+		}
+		res.Changed = true
+		res.Reason = "all backends down; A set deleted"
+		return res, nil
+	}
+
+	if equalSet(curNorm, target) {
 		res.Reason = "A set already matches; no write"
 		return res, nil
 	}
