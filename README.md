@@ -141,6 +141,10 @@ shared TXT (`gslb set-config`) and take effect on the next cycle.
 - **Split-brain**: two locks — lease claim CAS (§5.3) and lease prerequisite on
   every A write (§5.4). `TestStaleLeaderCannotOverwrite` proves a stale leader
   cannot overwrite the successor's record.
+- **Crash recovery**: `Restart=always` with `RestartSec=5s`. `watchdog.seconds`
+  defaults to 15s (cycle budget 13s) and is pinged after each bounded step;
+  a hard crash leaves the A set untouched until the 30s lease expires and a
+  peer takes over via CAS.
 - **All-backends-down**: the A RRset is deleted so clients fail fast (no stale IPs); it is re-created once backends recover.
 - **Transport**: classic DNS over UDP. Each query/UPDATE makes up to 3 attempts
   inside its timeout budget (same idea as `nsupdate`'s default UDP retry), so

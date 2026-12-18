@@ -24,7 +24,7 @@ func TestRenderUnit(t *testing.T) {
 		"ExecStart=/usr/local/bin/gslb run --config /etc/gslb/gslb.yaml",
 		"Restart=always",
 		"RestartSec=5s",
-		"WatchdogSec=6",
+		"WatchdogSec=15",
 		"NotifyAccess=main",
 		"MemoryMax=128M",
 		"NoNewPrivileges=yes",

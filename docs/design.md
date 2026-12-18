@@ -341,7 +341,7 @@ ExecStart=/usr/local/bin/gslb run --config /etc/gslb/gslb.yaml
 Restart=always
 RestartSec=5s
 TimeoutStopSec=15s
-WatchdogSec=90s
+WatchdogSec=15s
 NotifyAccess=main
 MemoryMax=128M
 TasksMax=64
@@ -360,7 +360,7 @@ ReadOnlyPaths=/etc/gslb/ha-dns-key.key
 WantedBy=multi-user.target
 ```
 
-- `WatchdogSec` 取探测周期 ×3（ismad 同款口径：每轮完成 sd_notify ping，容忍连续两轮慢/失败）
+- `WatchdogSec` 默认 15s（`watchdog.seconds` 可配，0 = `max(15s, probe.interval × 5)`）。不再用 ismad 的「探测周期 ×3」：默认 2s DNS 超时下单轮最坏可达 ~11s，6s 阈值会误杀健康进程。心跳在 Cycle 的每个有界步骤后发（配置/探测/租约/写 A），单轮另有 `CycleTimeout = WatchdogSec - 2s` 上限，防止多次 2s 超时叠加
 - `ProtectSystem=strict` 下如需写状态，须加 `ReadWritePaths=/var/lib/gslb /var/log/gslb`
 - TSIG key 文件用 volume 的说法作废——本机文件路径 `/etc/gslb/ha-dns-key.key`，0640 `root:gslb`，agent 只读
 

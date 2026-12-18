@@ -70,3 +70,7 @@ node_ip: 192.168.1.88
 
 watchdog:
   enabled: true
+  # systemd WatchdogSec. 0 = auto max(15s, probe.interval * 5).
+  # Must exceed the worst-case cycle (several bounded DNS calls); with the
+  # default 2s DNS timeout a cycle can take ~11s when packets are lost.
+  seconds: 15

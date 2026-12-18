@@ -40,6 +40,7 @@ func TestParseRejectsBadValues(t *testing.T) {
 		{"bad node ip", "site: A\nnode_ip: not-an-ip\n", "node_ip"},
 		{"renew >= ttl", "site: A\nnode_ip: 192.168.1.88\nlease:\n  ttl: 10s\n  renew_interval: 10s\n", "renew_interval"},
 		{"timeout >= interval", "site: A\nnode_ip: 192.168.1.88\nprobe:\n  interval: 1s\n  timeout: 1s\n", "probe.timeout"},
+		{"watchdog too short", "site: A\nnode_ip: 192.168.1.88\nwatchdog:\n  seconds: 2\n", "watchdog.seconds"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -75,12 +76,27 @@ func TestWriteTemplateIsValidYAML(t *testing.T) {
 
 func TestWatchdogSec(t *testing.T) {
 	cfg := Default()
-	if got := cfg.WatchdogSec(); got != 6 {
-		t.Errorf("WatchdogSec = %d, want 6 (2s * 3)", got)
+	if got := cfg.WatchdogSec(); got != 15 {
+		t.Errorf("WatchdogSec = %d, want 15", got)
 	}
+	if got := cfg.CycleTimeout(); got != 13*time.Second {
+		t.Errorf("CycleTimeout = %s, want 13s", got)
+	}
+	cfg.Watchdog.Seconds = 20
+	if got := cfg.WatchdogSec(); got != 20 {
+		t.Errorf("explicit WatchdogSec = %d, want 20", got)
+	}
+	if got := cfg.CycleTimeout(); got != 18*time.Second {
+		t.Errorf("explicit CycleTimeout = %s, want 18s", got)
+	}
+	cfg.Watchdog.Seconds = 0
 	cfg.Probe.Interval = 100 * time.Millisecond
-	if got := cfg.WatchdogSec(); got != 3 {
-		t.Errorf("WatchdogSec floor = %d, want 3", got)
+	if got := cfg.WatchdogSec(); got != 15 {
+		t.Errorf("auto WatchdogSec floor = %d, want 15", got)
+	}
+	cfg.Probe.Interval = 4 * time.Second
+	if got := cfg.WatchdogSec(); got != 20 {
+		t.Errorf("auto WatchdogSec = %d, want 20 (interval * 5)", got)
 	}
 }
 

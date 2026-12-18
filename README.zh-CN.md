@@ -133,6 +133,7 @@ gzip）；需要同时输出到 stderr/journald 时设 `log.console: true`。
   CAS）。与 v1 的 API 差异见 docs/design.md §5.7。
 - **防脑裂**：两道锁——租约抢占 CAS（§5.3）+ 每次写 A 的租约 prerequisite
   （§5.4）。`TestStaleLeaderCannotOverwrite` 证明老 leader 无法覆盖继任者写入的记录。
+- **崩溃恢复**：`Restart=always` + `RestartSec=5s`；`watchdog.seconds` 默认 15s（单轮 `CycleTimeout=13s`），心跳在每个有界步骤后发。租约 TTL 30s，硬崩溃后备节点最多 30s 接管，期间 A 记录保持最后健康集合。
 - **全后端 down**：删除整组 A 记录（客户端快速失败，不留旧 IP）；恢复后重新写入。
 - **传输**：经典 DNS over UDP；单次查询 / UPDATE 在超时预算内最多尝试 3 次
   （对齐 `nsupdate` 默认 UDP 重试思路），丢一个包不会让本轮失败。服务器返回的

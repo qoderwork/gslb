@@ -207,8 +207,19 @@ func (a *Agent) settingsTXT() string {
 	return fmt.Sprintf(`%s 300 IN TXT "%s"`, a.cfg.DNS.ConfigTxt, settings)
 }
 
-// Cycle performs one full decision round.
-func (a *Agent) Cycle(ctx context.Context) error {
+// Cycle performs one full decision round. The optional heartbeat is called
+// after each bounded step so the watchdog measures real progress instead of
+// the whole (possibly slow) cycle.
+func (a *Agent) Cycle(ctx context.Context, heartbeat ...func()) error {
+	ping := func() {
+		for _, hb := range heartbeat {
+			if hb != nil {
+				hb()
+			}
+		}
+	}
+	ping()
+
 	// Report (but do not apply) changes to the local YAML on disk.
 	a.configWatch.check(a.log)
 
@@ -217,6 +228,7 @@ func (a *Agent) Cycle(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ping()
 	// Shared TXT ttl= is authoritative so one edit applies to all nodes.
 	a.updater.SetRecordTTL(shared.RecordTTL)
 
@@ -224,12 +236,14 @@ func (a *Agent) Cycle(ctx context.Context) error {
 	pr := a.probe.CheckWithConfig(ctx, shared, a.cfg.Probe.Mode, a.cfg.Probe.HTTPPath)
 	a.log.Debug("agent: probe result",
 		"healthy", pr.Healthy, "down", pr.Down, "linkFailure", pr.LinkFailure)
+	ping()
 
 	// 3. Try to become / remain the lease owner. Only the owner writes.
 	st, err := a.lease.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("agent: acquire lease: %w", err)
 	}
+	ping()
 	if !st.Owner {
 		a.log.Debug("agent: not lease owner, skipping write", "reason", st.Reason)
 		return nil
@@ -244,6 +258,7 @@ func (a *Agent) Cycle(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("agent: apply: %w", err)
 	}
+	ping()
 	if res.Changed {
 		a.log.Info("agent: A record updated", "target", res.Target)
 	}
@@ -264,7 +279,10 @@ func (a *Agent) Run(ctx context.Context, heartbeat func()) error {
 		if heartbeat != nil {
 			heartbeat()
 		}
-		if err := a.Cycle(ctx); err != nil {
+		cycleCtx, cancel := context.WithTimeout(ctx, a.cfg.CycleTimeout())
+		err := a.Cycle(cycleCtx, heartbeat)
+		cancel()
+		if err != nil {
 			// One failed cycle must not kill the agent: the next tick retries.
 			a.log.Error("agent: cycle failed", "err", err)
 		}

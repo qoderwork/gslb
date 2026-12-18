@@ -275,3 +275,24 @@ func TestConfigWatchWarnsOnceOnDrift(t *testing.T) {
 		t.Errorf("warning count = %d, want 1: %s", got, buf.String())
 	}
 }
+
+func TestCycleHeartbeatsAtEveryStep(t *testing.T) {
+	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewWithClient(testConfig(srv.Addr), cli, quietLog())
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return true, nil
+	})
+	pings := 0
+	if err := a.Cycle(context.Background(), func() { pings++ }); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	// start, after config, after probe, after lease, after A apply.
+	if pings != 5 {
+		t.Errorf("heartbeat calls = %d, want 5", pings)
+	}
+}

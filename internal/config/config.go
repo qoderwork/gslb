@@ -99,6 +99,10 @@ type ProbeConfig struct {
 // WatchdogConfig controls systemd sd_notify heartbeat.
 type WatchdogConfig struct {
 	Enabled bool `yaml:"enabled"`
+	// Seconds is the systemd watchdog timeout. 0 means auto:
+	// max(15s, probe.interval * 5). It must exceed the worst-case cycle
+	// budget, otherwise a slow DNS server causes false restarts.
+	Seconds int `yaml:"seconds"`
 }
 
 // Default returns a usable configuration with safe, conservative values.
@@ -152,7 +156,7 @@ func Default() *Config {
 		},
 		Site:     "", // operator must set; empty is rejected by Validate
 		NodeIP:   "", // operator must set; empty is rejected by Validate
-		Watchdog: WatchdogConfig{Enabled: true},
+		Watchdog: WatchdogConfig{Enabled: true, Seconds: 15},
 	}
 	cfg.derive()
 	return cfg
@@ -363,6 +367,10 @@ func (c *Config) Validate() error {
 		add("log.file max_size_mb/max_backups/max_age_days must be >= 0")
 	}
 
+	if c.Watchdog.Seconds < 0 || (c.Watchdog.Seconds > 0 && c.Watchdog.Seconds < 3) {
+		add("watchdog.seconds must be 0 (auto) or >= 3, got %d", c.Watchdog.Seconds)
+	}
+
 	if c.Site == "" {
 		add("site must not be empty (e.g. A or B)")
 	}
@@ -376,12 +384,28 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// WatchdogSec returns the systemd WatchdogSec value: one full probe cycle
-// times three, tolerating two consecutive slow/failed cycles (ismad's rule).
+// WatchdogSec returns systemd's WatchdogSec. It must exceed the worst-case
+// cycle (several bounded DNS calls), not just the probe interval: with the
+// default 2s DNS timeout a single cycle can take ~11s when packets are lost.
+// 0 means auto: max(15s, probe.interval * 5).
 func (c *Config) WatchdogSec() int {
-	secs := int(c.Probe.Interval.Seconds() * 3)
-	if secs < 3 {
-		secs = 3
+	if c.Watchdog.Seconds > 0 {
+		return c.Watchdog.Seconds
+	}
+	secs := int(c.Probe.Interval.Seconds()) * 5
+	if secs < 15 {
+		secs = 15
 	}
 	return secs
+}
+
+// CycleTimeout bounds one decision round so a slow DNS server cannot stack
+// several per-call timeouts into a watchdog kill. Two seconds of slack are
+// kept for graceful release and the next heartbeat.
+func (c *Config) CycleTimeout() time.Duration {
+	budget := time.Duration(c.WatchdogSec())*time.Second - 2*time.Second
+	if budget < time.Second {
+		budget = time.Second
+	}
+	return budget
 }
