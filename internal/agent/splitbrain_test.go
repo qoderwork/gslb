@@ -31,8 +31,8 @@ func TestStaleLeaderCannotOverwrite(t *testing.T) {
 	staleLease := fmt.Sprintf("192.168.1.88 %d 3", time.Now().Add(-10).Unix())
 	up := dnscli.Update{
 		Zone:    "nms.ha.com.",
-		Prereqs: []string{`_owner.nms.ha.com. 30 IN TXT "` + escapeTXT(staleLease) + `"`},
-		Deletes: []string{"svc.nms.ha.com. 0 IN A 0.0.0.0"},
+		Prereqs: []string{`_owner.nms.ha.com. 0 IN TXT "` + escapeTXT(staleLease) + `"`},
+		Deletes: []string{"svc.nms.ha.com. A"},
 		Adds:    []string{"svc.nms.ha.com. 30 IN A 10.0.0.99"},
 	}
 	if err := cli.Apply(ctx, up); err == nil {
@@ -52,8 +52,8 @@ func TestStaleLeaderCannotOverwrite(t *testing.T) {
 	// The CURRENT leader, with the matching lease text, succeeds.
 	up2 := dnscli.Update{
 		Zone:    "nms.ha.com.",
-		Prereqs: []string{`_owner.nms.ha.com. 30 IN TXT "` + escapeTXT(newLease) + `"`},
-		Deletes: []string{"svc.nms.ha.com. 0 IN A 0.0.0.0"},
+		Prereqs: []string{`_owner.nms.ha.com. 0 IN TXT "` + escapeTXT(newLease) + `"`},
+		Deletes: []string{"svc.nms.ha.com. A"},
 		Adds:    []string{"svc.nms.ha.com. 30 IN A 192.168.21.88"},
 	}
 	if err := cli.Apply(ctx, up2); err != nil {

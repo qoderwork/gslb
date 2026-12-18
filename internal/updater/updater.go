@@ -87,9 +87,9 @@ func (u *Updater) Apply(ctx context.Context, healthyIPs []string, leaseText stri
 		Zone: u.zone,
 		// Second lock: only the current lease owner may write (plan §5.4).
 		Prereqs: []string{
-			fmt.Sprintf(`%s 30 IN TXT "%s"`, u.ownerTxt, escapeTXT(leaseText)),
+			fmt.Sprintf(`%s 0 IN TXT "%s"`, u.ownerTxt, escapeTXT(leaseText)),
 		},
-		Deletes: []string{u.service + " 0 IN A 0.0.0.0"},
+		Deletes: []string{u.service + " A"},
 	}
 	for _, ip := range target {
 		up.Adds = append(up.Adds, fmt.Sprintf("%s %d IN A %s", u.service, u.recordTTL, ip))

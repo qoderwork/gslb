@@ -76,8 +76,8 @@ func TestApplyBuildsCorrectUpdateMessage(t *testing.T) {
 
 	u := Update{
 		Zone:    "nms.ha.com.",
-		Prereqs: []string{`_owner.nms.ha.com. 30 IN TXT "192.168.21.88 1765700100 43"`},
-		Deletes: []string{"svc.nms.ha.com. 0 IN A 0.0.0.0"},
+		Prereqs: []string{`_owner.nms.ha.com. 0 IN TXT "192.168.21.88 1765700100 43"`},
+		Deletes: []string{"svc.nms.ha.com. A"},
 		Adds: []string{
 			"svc.nms.ha.com. 30 IN A 192.168.21.88",
 			"svc.nms.ha.com. 30 IN A 192.168.1.88",
@@ -95,10 +95,17 @@ func TestApplyBuildsCorrectUpdateMessage(t *testing.T) {
 		}
 		m.Answer = append(m.Answer, rr)
 	}
-	for _, s := range append(append([]string{}, u.Deletes...), u.Adds...) {
+	for _, s := range u.Deletes {
+		rr, err := newDeleteRRset(s)
+		if err != nil {
+			t.Fatalf("delete %q: %v", s, err)
+		}
+		m.Ns = append(m.Ns, rr)
+	}
+	for _, s := range u.Adds {
 		rr, err := dns.New(s)
 		if err != nil {
-			t.Fatalf("rr %q: %v", s, err)
+			t.Fatalf("add %q: %v", s, err)
 		}
 		m.Ns = append(m.Ns, rr)
 	}
@@ -165,8 +172,8 @@ func TestApplyRecoversFromDroppedPacket(t *testing.T) {
 	}
 	err = c.Apply(context.Background(), Update{
 		Zone:    "nms.ha.com.",
-		Prereqs: []string{`_owner.nms.ha.com. 30 IN TXT "192.168.1.88 1 1"`},
-		Deletes: []string{"svc.nms.ha.com. 0 IN A 0.0.0.0"},
+		Prereqs: []string{`_owner.nms.ha.com. 0 IN TXT "192.168.1.88 1 1"`},
+		Deletes: []string{"svc.nms.ha.com. A"},
 		Adds:    []string{"svc.nms.ha.com. 30 IN A 192.168.1.88"},
 	})
 	if err != nil {

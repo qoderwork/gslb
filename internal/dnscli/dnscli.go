@@ -263,7 +263,7 @@ func (c *Client) QueryA(ctx context.Context, name string) ([]string, error) {
 type Update struct {
 	Zone    string   // zone name, for the UPDATE envelope
 	Prereqs []string // RR strings placed in the Answer (prerequisite) section
-	Deletes []string // owner names whose RRsets are deleted (all types via ClassANY is NOT used; we delete by type)
+	Deletes []string // "<name> <TYPE>" entries whose whole RRset is deleted (ClassANY + empty rdata)
 	Adds    []string // full RR strings, e.g. "svc... 30 IN A 192.168.1.88"
 }
 
@@ -283,20 +283,11 @@ func (c *Client) Apply(ctx context.Context, u Update) error {
 			}
 			m.Answer = append(m.Answer, rr)
 		}
-		for _, owner := range u.Deletes {
-			// Delete the whole RRset of the given type by encoding an RR with
-			// ClassNONE/TTL=0; the type is taken from the owner string if present,
-			// otherwise we delete A (the common case for svc records).
-			s := owner
-			if !strings.Contains(s, " ") {
-				s = s + " 0 IN A 0.0.0.0"
-			}
-			rr, err := dns.New(s)
+		for _, spec := range u.Deletes {
+			rr, err := newDeleteRRset(spec)
 			if err != nil {
-				return nil, "", fmt.Errorf("dnscli: bad delete %q: %w", s, err)
+				return nil, "", err
 			}
-			rr.Header().Class = dns.ClassNONE
-			rr.Header().TTL = 0
 			m.Ns = append(m.Ns, rr)
 		}
 		for _, s := range u.Adds {
@@ -347,15 +338,29 @@ func PrereqNotExist(name string) string {
 
 func parsePrereq(s string) (dns.RR, error) {
 	if strings.HasPrefix(s, "!nonexist:") {
-		name := strings.TrimPrefix(s, "!nonexist:")
-		rr, err := dns.New(fmt.Sprintf("%s 0 IN TXT \"x\"", name))
-		if err != nil {
-			return nil, err
-		}
-		rr.Header().Class = dns.ClassANY // ANY class => "name/RRset must not exist"
+		name := ensureDot(strings.TrimPrefix(s, "!nonexist:"))
+		// RFC 2136 §2.4.5 "RRset does not exist": ClassNONE, TTL 0, empty RDATA.
+		rr := dns.TypeToRR[dns.TypeTXT]()
+		*rr.Header() = dns.Header{Name: name, Class: dns.ClassNONE}
 		return rr, nil
 	}
 	return dns.New(s)
+}
+
+// newDeleteRRset builds the RFC 2136 §2.5.2 "delete an RRset" record from a
+// "<name> <TYPE>" spec: owner name + type, ClassANY, TTL 0, empty RDATA.
+func newDeleteRRset(spec string) (dns.RR, error) {
+	f := strings.Fields(spec)
+	if len(f) != 2 {
+		return nil, fmt.Errorf("dnscli: bad delete %q (want \"<name> <TYPE>\")", spec)
+	}
+	code, ok := dns.StringToType[strings.ToUpper(f[1])]
+	if !ok {
+		return nil, fmt.Errorf("dnscli: bad delete type %q in %q", f[1], spec)
+	}
+	rr := dns.TypeToRR[code]()
+	*rr.Header() = dns.Header{Name: ensureDot(f[0]), Class: dns.ClassANY}
+	return rr, nil
 }
 
 // RcodeError reports a DNS response with a non-success rcode.

@@ -276,7 +276,7 @@ func cmdSetConfig(args []string) error {
 	}
 	up := dnscli.Update{
 		Zone:    cfg.DNS.Zone,
-		Deletes: []string{cfg.DNS.ConfigTxt + ` 0 IN TXT ""`},
+		Deletes: []string{cfg.DNS.ConfigTxt + " TXT"},
 	}
 	for _, s := range txts {
 		up.Adds = append(up.Adds, fmt.Sprintf(`%s 300 IN TXT "%s"`, cfg.DNS.ConfigTxt, s))

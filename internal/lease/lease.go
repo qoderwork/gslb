@@ -107,8 +107,8 @@ func (m *Manager) Release(ctx context.Context) error {
 	}
 	up := dnscli.Update{
 		Zone:    m.zone,
-		Prereqs: []string{m.rr(m.held.Raw)},
-		Deletes: []string{m.ownerTxt + " 0 IN TXT \"\""},
+		Prereqs: []string{m.prereqRR(m.held.Raw)},
+		Deletes: []string{m.ownerTxt + " TXT"},
 	}
 	if err := m.dns.Apply(ctx, up); err != nil {
 		if dnscli.IsPreconditionFailure(err) {
@@ -156,10 +156,10 @@ func (m *Manager) claim(ctx context.Context, current *Lease) (State, error) {
 		up.Prereqs = []string{dnscli.PrereqNotExist(m.ownerTxt)}
 	} else {
 		// Expired lease: CAS on its exact text so two contenders cannot both win.
-		up.Prereqs = []string{m.rr(current.Raw)}
-		up.Deletes = []string{m.ownerTxt + " 0 IN TXT \"\""}
+		up.Prereqs = []string{m.prereqRR(current.Raw)}
+		up.Deletes = []string{m.ownerTxt + " TXT"}
 	}
-	up.Adds = []string{m.rr(raw)}
+	up.Adds = []string{m.addRR(raw)}
 
 	if err := m.dns.Apply(ctx, up); err != nil {
 		if dnscli.IsPreconditionFailure(err) {
@@ -178,9 +178,9 @@ func (m *Manager) renew(ctx context.Context, current *Lease) (State, error) {
 	raw := format(m.nodeIP, time.Now().Add(m.ttl).Unix(), m.gen)
 	up := dnscli.Update{
 		Zone:    m.zone,
-		Prereqs: []string{m.rr(current.Raw)},
-		Deletes: []string{m.ownerTxt + " 0 IN TXT \"\""},
-		Adds:    []string{m.rr(raw)},
+		Prereqs: []string{m.prereqRR(current.Raw)},
+		Deletes: []string{m.ownerTxt + " TXT"},
+		Adds:    []string{m.addRR(raw)},
 	}
 	if err := m.dns.Apply(ctx, up); err != nil {
 		if dnscli.IsPreconditionFailure(err) {
@@ -194,8 +194,18 @@ func (m *Manager) renew(ctx context.Context, current *Lease) (State, error) {
 	return State{Owner: true, Lease: l, Reason: "renewed"}, nil
 }
 
-func (m *Manager) rr(raw string) string {
-	return fmt.Sprintf(`%s 30 IN TXT "%s"`, m.ownerTxt, raw)
+// prereqRR is the value-dependent prerequisite (RFC 2136 §2.4.3): TTL must be 0.
+func (m *Manager) prereqRR(raw string) string {
+	return fmt.Sprintf(`%s 0 IN TXT "%s"`, m.ownerTxt, raw)
+}
+
+// addRR is the lease value record written in the update section.
+func (m *Manager) addRR(raw string) string {
+	ttl := int(m.ttl.Seconds())
+	if ttl <= 0 {
+		ttl = 30
+	}
+	return fmt.Sprintf(`%s %d IN TXT "%s"`, m.ownerTxt, ttl, raw)
 }
 
 func format(ip string, expiry int64, gen uint64) string {

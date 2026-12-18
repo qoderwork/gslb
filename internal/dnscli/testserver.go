@@ -208,16 +208,22 @@ func (s *TestServer) handleUpdate(req, resp *dns.Msg) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Evaluate prerequisites (req.Answer). We support:
-	//   - ClassANY TXT: RRset must NOT exist (nxrrset)
-	//   - ClassINET TXT with value: RRset must exist with exactly that value (yxrrset)
+	// Evaluate prerequisites (req.Answer), RFC 2136 §2.4:
+	//   - ClassNONE TXT, empty rdata: RRset must NOT exist (nxrrset)
+	//   - ClassANY TXT, empty rdata:  RRset must exist (value independent)
+	//   - ClassINET TXT with value:   RRset must exist with exactly that value
 	for _, rr := range req.Answer {
 		h := rr.Header()
 		name := ensureDot(h.Name)
 		switch h.Class {
-		case dns.ClassANY:
+		case dns.ClassNONE:
 			if _, exists := s.txt[name]; exists {
 				resp.Rcode = dns.RcodeYXRrset
+				return
+			}
+		case dns.ClassANY:
+			if _, exists := s.txt[name]; !exists {
+				resp.Rcode = dns.RcodeNXRrset
 				return
 			}
 		case dns.ClassINET:
@@ -236,7 +242,7 @@ func (s *TestServer) handleUpdate(req, resp *dns.Msg) {
 		h := rr.Header()
 		name := ensureDot(h.Name)
 		switch h.Class {
-		case dns.ClassNONE: // delete RRset
+		case dns.ClassANY: // delete RRset (RFC 2136 2.5.2: ClassANY + empty rdata)
 			switch dns.RRToType(rr) {
 			case dns.TypeA:
 				delete(s.a, name)
