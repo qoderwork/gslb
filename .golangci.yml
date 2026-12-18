@@ -1,0 +1,86 @@
+version: "2"
+
+# Deterministic linter: the version is pinned in the Makefile and CI, and the
+# enabled set is explicit so a new golangci-lint default cannot turn a green
+# build red.
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - gosec
+    - bodyclose
+    - errorlint
+    - copyloopvar
+    - durationcheck
+    - depguard
+    - nilerr
+    - unconvert
+    - wastedassign
+
+  settings:
+    # Layer guardrails: config is the leaf; low-level DNS pieces must not
+    # depend on orchestration/install; internal packages never import the CLI.
+    depguard:
+      rules:
+        config-is-leaf:
+          files:
+            - "**/internal/config/*.go"
+          deny:
+            - pkg: "gslb/internal/"
+              desc: "internal/config is the bottom layer; it must not import any other internal package"
+        dnscli-is-low:
+          files:
+            - "**/internal/dnscli/*.go"
+          deny:
+            - pkg: "gslb/internal/agent"
+              desc: "dnscli must not depend on orchestration"
+            - pkg: "gslb/internal/lease"
+              desc: "dnscli must not depend on lease"
+            - pkg: "gslb/internal/probe"
+              desc: "dnscli must not depend on probe"
+            - pkg: "gslb/internal/svc"
+              desc: "dnscli must not depend on install logic"
+            - pkg: "gslb/internal/logx"
+              desc: "dnscli must not depend on logging setup"
+        no-internal-to-cmd:
+          files:
+            - "**/internal/**/*.go"
+          deny:
+            - pkg: "gslb/cmd/"
+              desc: "internal packages must never import the CLI"
+    errcheck:
+      check-type-assertions: true
+      check-blank: false
+    gosec:
+      excludes:
+        # InsecureSkipVerify is intentional and configurable (probe.tls_insecure
+        # mirrors curl -k for the internal ALARM_URL certificate).
+        - G402
+        # This daemon reads operator-configured key/config paths and installs
+        # files at fixed privileged paths; these are not untrusted inputs.
+        - G204
+        - G304
+        - G703
+        - G702
+        # File modes are deliberate: installed binary 0755, unit 0644,
+        # config/key 0640, logs 0600.
+        - G301
+        - G302
+        - G306
+        - G404
+
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
+          - bodyclose
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

@@ -139,10 +139,10 @@ func (c *Client) roundTrip(ctx context.Context, build func() (*dns.Msg, string, 
 		// per-attempt budget.
 		actx, acancel := context.WithTimeout(total, perAttempt)
 		cli := &dns.Client{Transport: dns.NewTransport()}
-		cli.Transport.ReadTimeout = perAttempt
-		cli.Transport.WriteTimeout = perAttempt
-		if cli.Transport.Dialer != nil {
-			cli.Transport.Dialer.Timeout = perAttempt
+		cli.ReadTimeout = perAttempt
+		cli.WriteTimeout = perAttempt
+		if cli.Dialer != nil {
+			cli.Dialer.Timeout = perAttempt
 		}
 		r, _, err := cli.Exchange(actx, m, "udp", c.server)
 		acancel()

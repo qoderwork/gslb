@@ -266,8 +266,8 @@ func (s *TestServer) handleUpdate(req, resp *dns.Msg) {
 					}
 				}
 			case *dns.A:
-				if v.A.Addr.IsValid() {
-					s.a[name] = append(s.a[name], v.A.Addr.String())
+				if v.Addr.IsValid() {
+					s.a[name] = append(s.a[name], v.Addr.String())
 					s.aTTL[name] = h.TTL
 				}
 			}

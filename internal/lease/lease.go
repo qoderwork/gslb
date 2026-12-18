@@ -10,7 +10,6 @@ package lease
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -134,18 +133,6 @@ func (m *Manager) read(ctx context.Context) (*Lease, error) {
 		return nil, nil
 	}
 	return parse(res.Strings[0])
-}
-
-func asRcode(err error, re **dnscli.RcodeError) bool {
-	if err == nil {
-		return false
-	}
-	var e *dnscli.RcodeError
-	if ok := errors.As(err, &e); ok {
-		*re = e
-		return true
-	}
-	return false
 }
 
 func (m *Manager) claim(ctx context.Context, current *Lease) (State, error) {

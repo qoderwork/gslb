@@ -58,7 +58,7 @@ func New(cfg *config.Config) (*slog.Logger, func() error, error) {
 	if len(writers) == 0 {
 		return nil, nil, errors.New("logx: no log sink: log.console is false and log.file.path is empty")
 	}
-	w := io.Writer(writers[0])
+	w := writers[0]
 	if len(writers) > 1 {
 		w = io.MultiWriter(writers...)
 	}

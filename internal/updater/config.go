@@ -80,11 +80,11 @@ func ParseSharedConfig(stringsIn []string) (*SharedConfig, error) {
 				}
 				seenBackends = true
 			case "ttl":
-				n, err := strconv.Atoi(val)
-				if err != nil || n <= 0 {
+				n, err := strconv.ParseUint(val, 10, 32)
+				if err != nil || n == 0 {
 					return nil, fmt.Errorf("invalid ttl %q", val)
 				}
-				cfg.RecordTTL = uint32(n)
+				cfg.RecordTTL = uint32(n) //nolint:gosec // ParseUint bitSize=32 guarantees the range
 			case "interval":
 				n, err := strconv.Atoi(val)
 				if err != nil || n <= 0 {

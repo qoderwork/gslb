@@ -279,7 +279,7 @@ func (c *Checker) checkOne(ctx context.Context, ip string, port int, mode, path 
 		if err != nil {
 			return false, err
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if c.acceptAny {
 			// network_ok() semantics: any HTTP response (not a transport error)
 			// proves the endpoint is reachable, regardless of status code.

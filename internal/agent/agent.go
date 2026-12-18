@@ -27,10 +27,6 @@ type Agent struct {
 	lease   *lease.Manager
 	updater *updater.Updater
 	log     *slog.Logger
-
-	// configTTLSeconds is the last seen TXT TTL, used to decide how often to
-	// re-read shared config (we simply re-read every cycle; cheap).
-	lastConfig []string
 }
 
 // New wires the agent from a validated local config.

@@ -16,8 +16,16 @@ RACE_ENV := CGO_CFLAGS="-O2 -g" CGO_LDFLAGS="-lsynchronization"
 endif
 
 GOLANGCI_VERSION := v2.15.0
+GOVULNCHECK_VERSION := v1.10.0
 
-.PHONY: all ci fmt vet lint deps test test-race build check help
+# Build provenance injected via -ldflags. Falls back to dev/none/unknown
+# outside a git checkout so a bare `go build` still works.
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)
+
+.PHONY: all ci fmt vet lint deps vuln test test-race build check help
 
 all: ci
 
@@ -55,9 +63,15 @@ test-race:
 	@echo "== go test -race =="
 	$(RACE_ENV) $(GO) test -race $(PKG) -count=1 -timeout 240s
 
+## vuln: call-chain-aware vulnerability scan
+vuln:
+	@echo "== govulncheck $(GOVULNCHECK_VERSION) =="
+	$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) $(PKG)
+
 build:
 	@echo "== go build =="
-	$(GO) build -o bin/gslb ./cmd/gslb
+	@mkdir -p bin
+	$(GO) build -trimpath -ldflags="$(LDFLAGS)" -o bin/gslb ./cmd/gslb
 
 check: ci
 
