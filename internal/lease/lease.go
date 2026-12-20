@@ -3,8 +3,10 @@
 //
 // Lease text format: "<owner-ip> <unix-expiry> <generation>"
 //   - owner-ip: this node's IP (for observability)
-//   - unix-expiry: Unix seconds when the lease expires (informational; the
-//     authoritative TTL is what BIND enforces)
+//   - unix-expiry: Unix seconds when the lease expires; this embedded
+//     timestamp (compared against the local clock) drives takeover together
+//     with the CAS below. The DNS TTL is cache-only: BIND does not delete
+//     the authoritative TXT when it elapses, so NTP-synced clocks matter.
 //   - generation: monotonic counter, incremented on each renew
 package lease
 
@@ -37,8 +39,9 @@ type Manager struct {
 	renewEvery time.Duration
 	log        *slog.Logger
 
-	held *Lease // non-nil only while we own it
-	gen  uint64
+	held      *Lease // non-nil only while we own it
+	gen       uint64
+	lastRenew time.Time
 }
 
 func New(dns *dnscli.Client, zone, ownerTxt, nodeIP string, ttl, renewEvery time.Duration, log *slog.Logger) *Manager {
@@ -75,8 +78,13 @@ func (m *Manager) Acquire(ctx context.Context) (State, error) {
 		return State{}, err
 	}
 
-	// We hold it and it is still ours: renew.
+	// We hold it and it is still ours: renew only when due. Ownership is
+	// confirmed on every read, so skipping the UPDATE is safe.
 	if m.held != nil && current != nil && current.OwnerIP == m.nodeIP {
+		if m.renewEvery > 0 && time.Since(m.lastRenew) < m.renewEvery {
+			m.held = current
+			return State{Owner: true, Lease: current, Reason: "renew not due"}, nil
+		}
 		return m.renew(ctx, current)
 	}
 	// Someone else holds a live lease: we are not owner.
@@ -117,6 +125,7 @@ func (m *Manager) Release(ctx context.Context) error {
 		return fmt.Errorf("lease: release: %w", err)
 	}
 	m.held = nil
+	m.lastRenew = time.Time{}
 	m.log.Info("lease: released")
 	return nil
 }
@@ -156,6 +165,7 @@ func (m *Manager) claim(ctx context.Context, current *Lease) (State, error) {
 	}
 	l := &Lease{OwnerIP: m.nodeIP, Expiry: time.Now().Add(m.ttl).Unix(), Generation: m.gen, Raw: raw}
 	m.held = l
+	m.lastRenew = time.Now()
 	m.log.Info("lease: acquired", "node", m.nodeIP, "generation", m.gen)
 	return State{Owner: true, Lease: l, Reason: "claimed"}, nil
 }
@@ -178,6 +188,7 @@ func (m *Manager) renew(ctx context.Context, current *Lease) (State, error) {
 	}
 	l := &Lease{OwnerIP: m.nodeIP, Expiry: time.Now().Add(m.ttl).Unix(), Generation: m.gen, Raw: raw}
 	m.held = l
+	m.lastRenew = time.Now()
 	return State{Owner: true, Lease: l, Reason: "renewed"}, nil
 }
 

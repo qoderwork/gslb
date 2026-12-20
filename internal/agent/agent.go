@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"gslb/internal/config"
@@ -28,6 +29,13 @@ type Agent struct {
 	lease   *lease.Manager
 	updater *updater.Updater
 	log     *slog.Logger
+
+	// Shared TXT may change probe.interval at runtime; Run reads these under mu.
+	mu              sync.Mutex
+	currentInterval time.Duration
+	// lastClampWarn is the oversized requested interval we last warned about,
+	// so the same bad TXT value does not re-warn on every cycle.
+	lastClampWarn time.Duration
 
 	// configWatch only reports local YAML drift. Local config is intentionally
 	// not hot-reloaded: identity fields (key, site, node_ip, zone) must be
@@ -87,12 +95,13 @@ func New(cfg *config.Config, log *slog.Logger) (*Agent, error) {
 		cfg.DNS.RecordTTL, log)
 
 	return &Agent{
-		cfg:     cfg,
-		dns:     dnsClient,
-		probe:   chk,
-		lease:   leaseMgr,
-		updater: up,
-		log:     log,
+		cfg:             cfg,
+		dns:             dnsClient,
+		probe:           chk,
+		lease:           leaseMgr,
+		updater:         up,
+		log:             log,
+		currentInterval: cfg.Probe.Interval,
 	}, nil
 }
 
@@ -105,7 +114,8 @@ func NewWithClient(cfg *config.Config, dnsClient *dnscli.Client, log *slog.Logge
 		cfg.Lease.TTL, cfg.Lease.RenewInterval, log)
 	up := updater.New(dnsClient, cfg.DNS.Zone, cfg.DNS.ServiceName, cfg.DNS.OwnerTxt,
 		cfg.DNS.RecordTTL, log)
-	return &Agent{cfg: cfg, dns: dnsClient, probe: chk, lease: leaseMgr, updater: up, log: log}
+	return &Agent{cfg: cfg, dns: dnsClient, probe: chk, lease: leaseMgr, updater: up,
+		log: log, currentInterval: cfg.Probe.Interval}
 }
 
 // WatchConfig enables the "changed on disk, restart required" warning. It is
@@ -137,7 +147,11 @@ func (a *Agent) readSharedConfig(ctx context.Context) (*updater.SharedConfig, er
 		}
 	}
 	needSettings := !hasConfigToken(raw, "ttl=")
-	needSelf := shared == nil || !containsBackend(shared.Backends, a.cfg.NodeIP)
+	// managed=1 is written by `gslb set-config`: from then on backends are
+	// operator-owned. Nodes must not re-add themselves after being removed.
+	// Before that (fresh zone) every node self-registers so first run works.
+	needSelf := !hasConfigToken(raw, "managed=") &&
+		(shared == nil || !containsBackend(shared.Backends, a.cfg.NodeIP))
 	if needSettings || needSelf {
 		up := dnscli.Update{Zone: a.cfg.DNS.Zone}
 		if needSettings {
@@ -162,7 +176,79 @@ func (a *Agent) readSharedConfig(ctx context.Context) (*updater.SharedConfig, er
 	if perr != nil {
 		return nil, fmt.Errorf("agent: parse shared config: %w", perr)
 	}
+	// Tuning keys are optional in the TXT: apply only the ones actually
+	// published, otherwise keep (or restore) the local YAML fallback.
+	a.applySharedTuning(shared)
 	return shared, nil
+}
+
+// applySharedTuning merges the optional TXT tuning keys onto the local
+// config. An explicitly published key wins cluster-wide; an absent key keeps
+// (or, if it was previously shared-managed and then removed, restores) the
+// local YAML value. ParseSharedConfig always synthesizes defaults, so the
+// Has* presence markers decide whether an override happened.
+func (a *Agent) applySharedTuning(s *updater.SharedConfig) {
+	if s.HasFailN {
+		a.probe.SetFailThreshold(s.FailN)
+	} else {
+		a.probe.SetFailThreshold(a.cfg.Probe.FailThreshold)
+	}
+	if s.HasOKN {
+		a.probe.SetOKThreshold(s.OKN)
+	} else {
+		a.probe.SetOKThreshold(a.cfg.Probe.OKThreshold)
+	}
+	if s.HasInterval {
+		a.setInterval(s.Interval)
+	} else {
+		a.useLocalInterval()
+	}
+}
+
+func (a *Agent) useLocalInterval() {
+	a.mu.Lock()
+	a.currentInterval = a.cfg.Probe.Interval
+	a.lastClampWarn = 0
+	a.mu.Unlock()
+}
+
+func (a *Agent) setInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	requested := d
+	capped := d
+	clamped := false
+	// Defensive clamp for TXT writes that bypass `gslb set-config` (e.g.
+	// raw nsupdate): the cycle loop drives lease renewal, so its period
+	// must stay within the lease safety bound.
+	if max := a.cfg.MaxSharedInterval(); max > 0 && d > max {
+		capped = max
+		clamped = true
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	// The same oversized value is re-read every cycle; log only when the
+	// offending value first appears or changes, otherwise a raw nsupdate
+	// would emit one warning per cycle.
+	if clamped && a.lastClampWarn != requested {
+		a.log.Warn("agent: shared interval exceeds lease safety bound; clamping",
+			"requested", requested, "cap", capped, "lease_ttl", a.cfg.Lease.TTL)
+		a.lastClampWarn = requested
+	}
+	if !clamped {
+		a.lastClampWarn = 0
+	}
+	a.currentInterval = capped
+}
+
+func (a *Agent) interval() time.Duration {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.currentInterval <= 0 {
+		return a.cfg.Probe.Interval
+	}
+	return a.currentInterval
 }
 
 func hasConfigToken(raw []string, prefix string) bool {
@@ -233,7 +319,7 @@ func (a *Agent) Cycle(ctx context.Context, heartbeat ...func()) error {
 	a.updater.SetRecordTTL(shared.RecordTTL)
 
 	// 2. Probe all candidates concurrently (hysteresis + link-failure guard).
-	pr := a.probe.CheckWithConfig(ctx, shared, a.cfg.Probe.Mode, a.cfg.Probe.HTTPPath)
+	pr := a.probe.CheckWithConfig(ctx, shared, a.cfg.Probe.Mode, a.cfg.Probe.HTTPPath, a.cfg.Probe.Port)
 	a.log.Debug("agent: probe result",
 		"healthy", pr.Healthy, "down", pr.Down, "linkFailure", pr.LinkFailure)
 	ping()
@@ -268,13 +354,6 @@ func (a *Agent) Cycle(ctx context.Context, heartbeat ...func()) error {
 // Run starts the loop until ctx is cancelled. sd_notify READY/WATCHDOG are
 // sent by the caller (cmd/gslb) via the heartbeat callback.
 func (a *Agent) Run(ctx context.Context, heartbeat func()) error {
-	interval := a.cfg.Probe.Interval
-	if interval <= 0 {
-		interval = 2 * time.Second
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
 	for {
 		if heartbeat != nil {
 			heartbeat()
@@ -286,11 +365,36 @@ func (a *Agent) Run(ctx context.Context, heartbeat func()) error {
 			// One failed cycle must not kill the agent: the next tick retries.
 			a.log.Error("agent: cycle failed", "err", err)
 		}
-		select {
-		case <-ctx.Done():
+		if !waitNextCycle(ctx, a.interval(), heartbeat) {
 			a.log.Info("agent: stopping")
 			return nil
-		case <-ticker.C:
+		}
+	}
+}
+
+// waitNextCycle waits for the (possibly shared-configured) interval while
+// still feeding the watchdog, so a long interval cannot look like a hang.
+func waitNextCycle(ctx context.Context, d time.Duration, heartbeat func()) bool {
+	if d <= 0 {
+		d = 2 * time.Second
+	}
+	deadline := time.NewTimer(d)
+	defer deadline.Stop()
+	hb := time.NewTicker(2 * time.Second)
+	defer hb.Stop()
+	if heartbeat != nil {
+		heartbeat()
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-deadline.C:
+			return true
+		case <-hb.C:
+			if heartbeat != nil {
+				heartbeat()
+			}
 		}
 	}
 }

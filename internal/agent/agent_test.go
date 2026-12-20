@@ -296,3 +296,115 @@ func TestCycleHeartbeatsAtEveryStep(t *testing.T) {
 		t.Errorf("heartbeat calls = %d, want 5", pings)
 	}
 }
+
+func TestManagedBackendsNotOverriddenByRunningNode(t *testing.T) {
+	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.",
+		"backends=192.168.21.88@B ttl=30 interval=2 fail=3 ok=2 probe=https:/nginxHealth:1443 managed=1")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(srv.Addr)
+	cfg.NodeIP = "192.168.1.88"
+	cfg.Site = "A"
+	a := NewWithClient(cfg, cli, quietLog())
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return true, nil
+	})
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	txt, err := cli.QueryTXT(context.Background(), cfg.DNS.ConfigTxt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(txt.Strings, " ")
+	if strings.Contains(joined, "192.168.1.88") {
+		t.Errorf("running node re-added itself to managed backends: %q", joined)
+	}
+	if !strings.Contains(joined, "managed=1") {
+		t.Errorf("managed marker lost: %q", joined)
+	}
+}
+
+func TestSharedIntervalApplied(t *testing.T) {
+	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.",
+		"backends=192.168.1.88@A ttl=30 interval=5 fail=3 ok=2 probe=https:/nginxHealth:1443")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewWithClient(testConfig(srv.Addr), cli, quietLog())
+	if _, err := a.readSharedConfig(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.interval(); got != 5*time.Second {
+		t.Errorf("interval = %s, want 5s from shared TXT", got)
+	}
+}
+
+func TestSharedIntervalClampedToLeaseTTL(t *testing.T) {
+	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.",
+		"backends=192.168.1.88@A ttl=30 interval=60 fail=3 ok=2 probe=https:/nginxHealth:1443")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewWithClient(testConfig(srv.Addr), cli, quietLog())
+	if _, err := a.readSharedConfig(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Defaults: lease.ttl=30s, cycle budget=13s (watchdog 15s-2s), so the
+	// cap is (30-13)/2 = 8s; the shared 60s must be clamped to that.
+	if got := a.interval(); got != 8*time.Second {
+		t.Errorf("interval = %s, want clamp to 8s", got)
+	}
+}
+
+// TestMissingSharedTuningKeepsLocalValues verifies the fallback contract:
+// fail/ok/interval absent from the TXT must not be replaced by the parser's
+// built-in defaults (3/2/2s); the local YAML values stay in effect.
+func TestMissingSharedTuningKeepsLocalValues(t *testing.T) {
+	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(srv.Addr)
+	cfg.Probe.Interval = 5 * time.Second
+	cfg.Probe.FailThreshold = 7
+	cfg.Probe.OKThreshold = 4
+	a := NewWithClient(cfg, cli, quietLog())
+	if _, err := a.readSharedConfig(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.interval(); got != 5*time.Second {
+		t.Errorf("interval = %s, want local 5s when TXT omits interval=", got)
+	}
+	if failN, okN := a.probe.Thresholds(); failN != 7 || okN != 4 {
+		t.Errorf("thresholds = %d/%d, want local 7/4 when TXT omits fail=/ok=", failN, okN)
+	}
+}
+
+func TestClampWarningLoggedOncePerValue(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	a := NewWithClient(testConfig("127.0.0.1:0"), nil, log)
+	for i := 0; i < 3; i++ {
+		a.setInterval(60 * time.Second)
+	}
+	if n := strings.Count(buf.String(), "exceeds lease safety bound"); n != 1 {
+		t.Fatalf("clamp warnings for repeated 60s = %d, want 1; log:\n%s", n, buf.String())
+	}
+	// A valid interval rearms the warning, so a later fresh oversized edit
+	// is reported again.
+	a.setInterval(2 * time.Second)
+	a.setInterval(60 * time.Second)
+	if n := strings.Count(buf.String(), "exceeds lease safety bound"); n != 2 {
+		t.Fatalf("clamp warnings after re-arm = %d, want 2; log:\n%s", n, buf.String())
+	}
+}

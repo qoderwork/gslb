@@ -175,3 +175,50 @@ dns:
 		t.Errorf("explicit names not kept: %+v", cfg.DNS)
 	}
 }
+
+func TestValidateSharedIntervalBound(t *testing.T) {
+	cfg := Default() // ttl=30s, watchdog=15s -> cycle=13s -> cap=(30-13)/2=8s
+	if got := cfg.MaxSharedInterval(); got != 8*time.Second {
+		t.Fatalf("MaxSharedInterval = %s, want 8s", got)
+	}
+	if err := cfg.ValidateSharedInterval(8 * time.Second); err != nil {
+		t.Errorf("interval equal to cap should be allowed: %v", err)
+	}
+	if err := cfg.ValidateSharedInterval(9 * time.Second); err == nil {
+		t.Error("interval 9s (> lease-safe cap) must be rejected")
+	}
+	if err := cfg.ValidateSharedInterval(0); err == nil {
+		t.Error("zero interval must be rejected")
+	}
+}
+
+func TestValidateLeaseCycleBudget(t *testing.T) {
+	base := func() *Config {
+		c, err := Parse([]byte("site: A\nnode_ip: 192.168.1.88\n"))
+		if err != nil {
+			t.Fatalf("default-ish config must parse/validate: %v", err)
+		}
+		return c
+	}
+	if err := base().Validate(); err != nil {
+		t.Fatalf("default config must validate: %v", err)
+	}
+	// ttl=15s with the default 13s cycle budget leaves a 1s interval cap;
+	// the default 2s probe.interval must be rejected by the combined check.
+	small := base()
+	small.Lease.TTL = 15 * time.Second
+	if err := small.Validate(); err == nil ||
+		!strings.Contains(err.Error(), "lease-safe interval bound") {
+		t.Fatalf("expected lease-safe interval error, got %v", err)
+	}
+	// A cycle budget >= lease TTL is rejected outright, even with a tiny
+	// interval and probe timeout.
+	tight := base()
+	tight.Lease.TTL = 12 * time.Second
+	tight.Probe.Interval = 1 * time.Second
+	tight.Probe.Timeout = 200 * time.Millisecond
+	if err := tight.Validate(); err == nil ||
+		!strings.Contains(err.Error(), "worst-case cycle budget") {
+		t.Fatalf("expected cycle-budget error, got %v", err)
+	}
+}

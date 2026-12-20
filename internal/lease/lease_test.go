@@ -1,6 +1,7 @@
 package lease
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"strings"
@@ -61,5 +62,31 @@ func TestManagerHeldEmptyInitially(t *testing.T) {
 	}
 	if !strings.HasSuffix(m.ownerTxt, ".") {
 		t.Errorf("ownerTxt=%q", m.ownerTxt)
+	}
+}
+
+func TestRenewIsThrottledByRenewInterval(t *testing.T) {
+	srv := dnscli.StartTestServer(t, "ha-dns-key.", "dGVzdC1zZWNyZXQ=")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", "dGVzdC1zZWNyZXQ=", 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	m := New(cli, "nms.ha.com.", "_owner.nms.ha.com.", "192.168.1.88",
+		30*time.Second, 10*time.Second, log)
+	st, err := m.Acquire(context.Background())
+	if err != nil || !st.Owner {
+		t.Fatalf("claim: st=%+v err=%v", st, err)
+	}
+	before := srv.UpdateCount()
+	st, err = m.Acquire(context.Background())
+	if err != nil || !st.Owner {
+		t.Fatalf("second acquire: st=%+v err=%v", st, err)
+	}
+	if got := srv.UpdateCount() - before; got != 0 {
+		t.Errorf("renew_before_due applied %d updates, want 0", got)
+	}
+	if st.Reason != "renew not due" {
+		t.Errorf("reason = %q, want renew not due", st.Reason)
 	}
 }

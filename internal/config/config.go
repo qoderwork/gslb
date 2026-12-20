@@ -253,6 +253,47 @@ func WriteTemplate(w io.Writer) error {
 	return err
 }
 
+// MaxSharedInterval is the largest cycle interval a node may run with,
+// whether it comes from the shared TXT or the local probe.interval fallback.
+//
+// A Cycle is bounded by CycleTimeout and the loop then waits one interval
+// before the next Cycle, so the conservative worst-case gap between two
+// lease Acquire calls is CycleTimeout + interval. Require two interval-sized
+// windows of slack inside the lease TTL:
+//
+//	CycleTimeout + 2*interval <= lease.ttl
+//
+// i.e. interval <= (lease.ttl - CycleTimeout) / 2. With the defaults
+// (ttl=30s, watchdog=15s -> cycle=13s) the cap is 8s.
+//
+// The bound is derived from THIS node's lease.ttl. The shared TXT is
+// cluster-wide, so a cluster whose nodes use different lease.ttl values must
+// size it against the smallest one; nodes with a tighter local value clamp
+// and warn on larger TXT intervals.
+func (c *Config) MaxSharedInterval() time.Duration {
+	if c.Lease.TTL <= 0 {
+		return 0
+	}
+	slack := c.Lease.TTL - c.CycleTimeout()
+	if slack <= 0 {
+		return 0
+	}
+	// Truncate to whole seconds: shared intervals are published as integer
+	// seconds, and rounding down keeps the bound conservative.
+	return (slack / 2).Truncate(time.Second)
+}
+
+// ValidateSharedInterval checks an operator-supplied shared interval.
+func (c *Config) ValidateSharedInterval(d time.Duration) error {
+	if d <= 0 {
+		return fmt.Errorf("shared interval must be > 0")
+	}
+	if max := c.MaxSharedInterval(); max > 0 && d > max {
+		return fmt.Errorf("shared interval %s exceeds lease safety bound %s ((lease.ttl - cycle timeout)/2); lower --interval or raise lease.ttl/watchdog.seconds in the local config", d, max)
+	}
+	return nil
+}
+
 // Validate checks the config is complete and internally consistent.
 func (c *Config) Validate() error {
 	var errs []string
@@ -314,6 +355,20 @@ func (c *Config) Validate() error {
 	}
 	if c.Lease.TTL > 0 && c.Lease.RenewInterval >= c.Lease.TTL {
 		add("lease.renew_interval (%s) must be < lease.ttl (%s)", c.Lease.RenewInterval, c.Lease.TTL)
+	}
+	// Lease acquisition/renewal only runs inside a Cycle, and the loop waits
+	// one interval after each Cycle. A cycle that can consume the whole TTL
+	// (or an interval too large to leave two windows of slack) lets the
+	// embedded lease expiry pass before the next Acquire. See
+	// MaxSharedInterval for the formula.
+	if c.Lease.TTL > 0 {
+		cycleBudget := c.CycleTimeout()
+		switch {
+		case cycleBudget >= c.Lease.TTL:
+			add("lease.ttl (%s) must exceed one worst-case cycle budget (%s = watchdog.seconds-2s); raise lease.ttl or watchdog.seconds", c.Lease.TTL, cycleBudget)
+		case c.Probe.Interval > 0 && c.Probe.Interval > c.MaxSharedInterval():
+			add("probe.interval (%s) exceeds the lease-safe interval bound %s ((lease.ttl - cycle budget)/2); lower probe.interval or raise lease.ttl/watchdog.seconds", c.Probe.Interval, c.MaxSharedInterval())
+		}
 	}
 
 	if c.Probe.Interval <= 0 {

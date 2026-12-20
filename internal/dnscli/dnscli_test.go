@@ -2,6 +2,7 @@ package dnscli
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -290,5 +291,17 @@ func TestNoRetryOnRcode(t *testing.T) {
 	}
 	if got := srv.Requests(); got != 1 {
 		t.Errorf("NXDOMAIN response must not be retried: requests = %d", got)
+	}
+}
+
+func TestVerifyRejectsUnsignedResponse(t *testing.T) {
+	c, err := NewWithSecret("127.0.0.1:53", "ha-dns-key.", testSecret, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := dns.NewMsg("nms.ha.com.", dns.TypeTXT)
+	err = c.verify(m, "")
+	if !errors.Is(err, dns.ErrNoTSIG) {
+		t.Errorf("unsigned response error = %v, want ErrNoTSIG", err)
 	}
 }

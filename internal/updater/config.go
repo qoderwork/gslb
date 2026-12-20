@@ -25,6 +25,18 @@ type SharedConfig struct {
 	ProbeMode string
 	ProbePath string
 	Port      int
+
+	// Presence markers: the parser fills built-in defaults into the value
+	// fields above even when the TXT omits the key. Callers must use these
+	// to tell an explicitly published value from a synthesized default, and
+	// only override local configuration when the marker is true.
+	HasInterval bool
+	HasFailN    bool
+	HasOKN      bool
+	// HasProbe marks an explicit probe=<mode>:/<path>:<port> triple. When
+	// false the Synthesized ProbeMode/ProbePath/Port defaults must not
+	// override the local YAML probe settings.
+	HasProbe bool
 }
 
 // ParseSharedConfig parses the TXT character-strings published at
@@ -91,24 +103,28 @@ func ParseSharedConfig(stringsIn []string) (*SharedConfig, error) {
 					return nil, fmt.Errorf("invalid interval %q", val)
 				}
 				cfg.Interval = time.Duration(n) * time.Second
+				cfg.HasInterval = true
 			case "fail":
 				n, err := strconv.Atoi(val)
 				if err != nil || n < 1 {
 					return nil, fmt.Errorf("invalid fail %q", val)
 				}
 				cfg.FailN = n
+				cfg.HasFailN = true
 			case "ok":
 				n, err := strconv.Atoi(val)
 				if err != nil || n < 1 {
 					return nil, fmt.Errorf("invalid ok %q", val)
 				}
 				cfg.OKN = n
+				cfg.HasOKN = true
 			case "probe":
 				mode, path, port, err := parseProbe(val)
 				if err != nil {
 					return nil, err
 				}
 				cfg.ProbeMode, cfg.ProbePath, cfg.Port = mode, path, port
+				cfg.HasProbe = true
 			}
 		}
 	}

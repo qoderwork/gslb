@@ -1,6 +1,6 @@
 # 动态 DNS 更新（轻量 GSLB）方案
 
-> 状态：待评审 · 2026-12-14
+> 状态：已实现并试运行 · 2026-12-18（细节以 README 与 `GSLB_部署记录_20261218.md` 为准）
 
 ## 一、背景
 
@@ -175,18 +175,18 @@ A 记录本来就是最终一致的，TTL 30s 的切换窗口对 DNS 场景足�
 
 ```
 _config.nms.ha.com  TXT  "backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B"
-                       TXT  "ttl=30 interval=2 fail=3 ok=2 probe=https:/nginxHealth:1443"
+                       TXT  "ttl=30 interval=2 fail=3 ok=2 probe=https:/nginxHealth:1443 managed=1"
 ```
 
 每个候选带站点标记（`@A` / `@B`），供就近性分组和「链路 down 误判」判定使用；未标注时按 IP 网段自动推断（`192.168.1.x` → A，`192.168.21.x` → B）。
 
-- 改配置 = 一次 nsupdate，`gslb --set-config` 子命令完成，不用登录三台机器
+- 改配置 = 一次 nsupdate，`gslb set-config` 子命令完成，不用登录三台机器。该命令写入 `managed=1`：标记后 `backends=` 归运维所有，运行中的节点**不会**把自己重新加回，摘节点直接改列表即可；空 zone 首次启动时节点才自注册，自注册不写 `managed=1`。
 - 每轮 `dig @10.0.0.72 +norecurse +short _config.nms.ha.com TXT` 读取，下一轮自动生效
 
 ### 5.2 健康检查
 
 - 每 2s 探测全部候选（HTTP(S) 或 TCP）。默认使用 nginx 健康接口：`GET https://<ip>:1443/nginxHealth`（返回 `OK`）、`tls_insecure`（类似 `curl -k`）、**只有 2xx/3xx 算可达**（`accept_any_status: false`）；不跟随 redirect。
-- 连续 3 次失败判 down，连续 2 次成功判 up（滞回，避免抖动）
+- 连续 3 次失败判 down，连续 2 次成功判 up（滞回，避免抖动）；`fail`/`ok`/`interval` 每轮解析后热更新 Checker 与主循环等待间隔，但**仅当 TXT 显式包含对应键时才覆盖**（`SharedConfig.Has*` 存在性标记），缺键时沿用并可恢复本地 YAML 值——解析器的 3/2/2s 只是缺记录时的合成默认。共享 interval 与本地 `probe.interval` 都受租约安全上限约束：`interval ≤ (lease.ttl - CycleTimeout)/2`（默认 `(30s-13s)/2=8s`），`Config.Validate` 另校验 `CycleTimeout < lease.ttl`；集群各节点 `lease.ttl` 不同时以最小值为准。`probe=` 同样是 presence 语义：TXT 有 `probe=` 时覆盖 mode/path/port（含 https path），缺省时回退本地 `probe.mode/http_path/port`。
 - 得到「健康 IP 集合」，与配置顺序无关
 - **跨站点误判防护**：若某站点全部候选同时失败，且本站点候选正常，则先判为「站点间链路故障」而非「服务全挂」——保留该站点 IP 在 A 记录里（并告警），避免因专线抖动把远端全部摘除。判定依据：同站点全 down + 跨站探测延迟突增/超时模式一致。
 - 探测源本站点的候选优先级更高：本地探测结果作为该站点服务状态的权威信号，远端探测仅作辅助。
@@ -210,8 +210,8 @@ send
 
 前置条件不满足时服务器拒绝整个 UPDATE，抢锁失败者知道自己没拿到。读租约同样用 `dig @10.0.0.72 +norecurse` 直连权威服务器，绕开缓存。
 
-- 租约 TTL 30s，leader 每 10s 续约
-- leader 挂了租约到期，其他节点自动接管
+- 租约 TTL 30s，leader 每 `lease.renew_interval`（默认 10s）续约；每轮仍读 TXT 确认所有权，但续约 UPDATE 按周期节流
+- leader 挂了内嵌时间戳过期后，其他节点靠 CAS 接管；DNS TTL 不会自动删除 TXT 记录，各节点需时钟同步（NTP/chrony）。旧措辞「TTL 到期自然释放」不准确。
 
 ### 5.4 DNS 写入
 
@@ -319,7 +319,7 @@ sudo ./gslb uninstall [--purge]
 2. 校验 systemd 可用（`/run/systemd/system` 或 `systemctl`）
 3. 校验/创建专用系统用户（默认 `gslb`，`useradd --system --home-dir /var/lib/gslb --shell /sbin/nologin`）
 4. 复制二进制到 `/usr/local/bin/gslb`（0755）；检查 source == dest 时跳过，避免自复制截断
-5. 安装配置到 `/etc/gslb/gslb.yaml`（0640，属主 `gslb`）；**已存在则不覆盖**，另存 `.new` 模板
+5. 安装配置到 `/etc/gslb/gslb.yaml`（0640，服务用户属主）；**已存在则不覆盖**，把本次传入的新源配置另存为 `.new`（0640，服务用户属主），不是旧配置的副本
 6. 创建运行目录 `/var/lib/gslb`、`/var/log/gslb`（0750）
 7. 备份旧 unit → 写 `/etc/systemd/system/gslb.service`
 8. 写状态文件 `/etc/gslb/installed.json`（0600），记录 user/paths/unit，供 uninstall 精确还原
@@ -413,7 +413,7 @@ sudo /usr/local/bin/gslb check      # 自检：DNS 可达、key 可读、配置 
 sudo /usr/local/bin/gslb config-show  # 读当前 TXT 配置和 A 记录
 ```
 
-日志走 journal（`SyslogIdentifier=gslb`），不再写文件日志；`log_dir` 仅作目录占位，与 ismad 保持结构一致。
+日志默认写文件 `/var/log/gslb/gslb.log`（lumberjack 轮转 30MB×10/30 天/gzip）；unit 的 `StandardOutput=journal` 仍保留，但程序默认 `log.console: false`，journal 里只有 systemd 自身消息。需要同时输出 stderr 时设 `log.console: true`。
 
 ## 八、风险与边界
 

@@ -284,9 +284,14 @@ func cmdSetConfig(args []string) error {
 	txts := []string{
 		"backends=" + *backends,
 		fmt.Sprintf("ttl=%d interval=%d fail=%d ok=%d probe=%s", *ttl, *interval, *failN, *okN, *probe),
+		// Marks the list as operator-owned so running nodes never re-add themselves.
+		"managed=1",
 	}
 	if _, err := updater.ParseSharedConfig(txts); err != nil {
 		return fmt.Errorf("refusing to write invalid config: %w", err)
+	}
+	if err := cfg.ValidateSharedInterval(time.Duration(*interval) * time.Second); err != nil {
+		return fmt.Errorf("refusing to write unsafe interval: %w", err)
 	}
 	up := dnscli.Update{
 		Zone:    cfg.DNS.Zone,

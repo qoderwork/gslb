@@ -1,6 +1,8 @@
 package svc
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -60,5 +62,22 @@ func TestBackupName(t *testing.T) {
 	name := BackupName("/etc/systemd/system/gslb.service", time.Unix(1765700000, 0))
 	if !strings.HasPrefix(name, "/etc/systemd/system/gslb.service.bak.1765700000") {
 		t.Errorf("backup name=%q", name)
+	}
+}
+
+func TestNewConfigDataUsesSourceConfig(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.yaml")
+	want := "site: A\nnode_ip: 192.168.1.88\n"
+	if err := os.WriteFile(src, []byte(want), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	got, err := newConfigData(cfg, Options{ConfigPath: src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Errorf("newConfigData = %q, want source %q", got, want)
 	}
 }

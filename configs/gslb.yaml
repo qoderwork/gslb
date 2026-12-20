@@ -46,6 +46,10 @@ dns:
   record_ttl: 30
 
 lease:
+  # ttl must stay larger than one worst-case cycle plus the interval: the
+  # agent validates interval <= (ttl - (watchdog.seconds-2s))/2 (default cap
+  # 8s with ttl=30s/watchdog=15s). In a cluster whose nodes use different
+  # lease.ttl values, size this for the SMALLEST ttl among all nodes.
   ttl: 30s
   renew_interval: 10s
 

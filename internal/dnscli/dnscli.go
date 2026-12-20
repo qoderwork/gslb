@@ -489,7 +489,10 @@ func (c *Client) sign(m *dns.Msg) string {
 // verify checks the response TSIG, chaining to the request MAC.
 func (c *Client) verify(response *dns.Msg, reqMAC string) error {
 	opt := &dns.TSIGOption{RequestMAC: reqMAC}
-	if err := dns.TSIGVerify(response, c.signer, opt); err != nil && !errors.Is(err, dns.ErrNoTSIG) {
+	// Requests are always signed, so a response must be signed too. Accepting
+	// an unsigned response would allow injected TXT/A data to bypass the
+	// read-back checks (spoofing still requires winning the UDP transaction).
+	if err := dns.TSIGVerify(response, c.signer, opt); err != nil {
 		return fmt.Errorf("dnscli: TSIG verify: %w", err)
 	}
 	return nil

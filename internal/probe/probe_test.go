@@ -145,3 +145,81 @@ func TestHTTPSProbeAcceptAnyStatus(t *testing.T) {
 		t.Errorf("strict mode should treat 405 as down: %+v", r)
 	}
 }
+
+func TestSetThresholdsChangeDecision(t *testing.T) {
+	ok := true
+	c := New("A", 3, 1, 100*time.Millisecond, quietLog())
+	c.checkFn = func(context.Context, string, int, string, string) (bool, error) {
+		return ok, nil
+	}
+	eps := []updater.Candidate{{IP: "192.168.1.88", Site: "A"}}
+	ok = false
+	if r := c.Check(context.Background(), eps, 8080, "tcp", ""); len(r.Down) != 0 {
+		t.Fatalf("failN=3 should tolerate one failure: %+v", r)
+	}
+	c.SetFailThreshold(1)
+	c.SetOKThreshold(1)
+	if r := c.Check(context.Background(), eps, 8080, "tcp", ""); len(r.Down) != 1 {
+		t.Errorf("failN=1 should mark IP down: %+v", r)
+	}
+	if failN, okN := c.Thresholds(); failN != 1 || okN != 1 {
+		t.Errorf("Thresholds = %d/%d, want 1/1", failN, okN)
+	}
+}
+
+func TestCheckWithConfigUsesSharedPathForHTTPS(t *testing.T) {
+	gotPath := ""
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	_, portStr, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
+	port, _ := strconv.Atoi(portStr)
+	c := New("A", 1, 1, 2*time.Second, quietLog())
+	c.ConfigureHTTP("GET", true, false)
+	t.Cleanup(c.client.CloseIdleConnections)
+	shared := &updater.SharedConfig{
+		Backends:  []updater.Candidate{{IP: "127.0.0.1", Site: "A"}},
+		Port:      port,
+		ProbeMode: "https",
+		ProbePath: "/shared-health",
+		HasProbe:  true,
+	}
+	r := c.CheckWithConfig(context.Background(), shared, "https", "/local-health", 1)
+	if len(r.Healthy) != 1 {
+		t.Fatalf("expected healthy, got %+v", r)
+	}
+	if gotPath != "/shared-health" {
+		t.Errorf("path = %q, want shared /shared-health", gotPath)
+	}
+}
+
+func TestCheckWithConfigProbeFallbackWhenAbsent(t *testing.T) {
+	var gotMode, gotPath string
+	var gotPort int
+	c := New("A", 1, 1, time.Second, quietLog())
+	c.checkFn = func(_ context.Context, _ string, port int, mode, path string) (bool, error) {
+		gotMode, gotPath, gotPort = mode, path, port
+		return true, nil
+	}
+	shared := &updater.SharedConfig{
+		Backends:  []updater.Candidate{{IP: "192.168.1.88", Site: "A"}},
+		Port:      1443,
+		ProbeMode: "https",
+		ProbePath: "/nginxHealth",
+		// HasProbe false: parser defaults must not override local settings.
+	}
+	c.CheckWithConfig(context.Background(), shared, "tcp", "", 5300)
+	if gotMode != "tcp" || gotPort != 5300 || gotPath != "" {
+		t.Errorf("fallback = %s/%d/%q, want tcp/5300/empty", gotMode, gotPort, gotPath)
+	}
+	shared.HasProbe = true
+	shared.ProbeMode = "https"
+	shared.ProbePath = "/shared"
+	shared.Port = 9443
+	c.CheckWithConfig(context.Background(), shared, "tcp", "", 5300)
+	if gotMode != "https" || gotPort != 9443 || gotPath != "/shared" {
+		t.Errorf("shared = %s/%d/%q, want https/9443//shared", gotMode, gotPort, gotPath)
+	}
+}

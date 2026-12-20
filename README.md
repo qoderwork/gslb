@@ -116,6 +116,8 @@ gslb check                        # DNS/key/shared-config health
 gslb config-show                  # current shared config + A set
 gslb set-config --backends '192.168.1.88@A,192.168.21.88@B,192.168.21.99@B' \
                   --ttl 30 --interval 2 --fail 3 --ok 2 --probe https:/nginxHealth:1443
+# Writes managed=1: backends become operator-owned. Running nodes will not
+# re-add themselves, so removing a node is just a list edit (no service stop).
 gslb once --json                  # one decision cycle (debugging)
 gslb uninstall [--purge]
 ```
@@ -138,6 +140,20 @@ shared TXT (`gslb set-config`) and take effect on the next cycle.
   Trade-offs and the quorum trap of a 1+2 cross-site cluster are in docs/design.md §4.3–4.4.
 - **DNS library**: `codeberg.org/miekg/dns` v2 (validated: UPDATE + TSIG +
   prerequisite CAS). API differences from v1 are documented in docs/design.md §5.7.
+- **Shared config is live**: `fail`/`ok`/`interval` are applied from TXT every
+  cycle, but only the keys actually present override the local YAML; absent
+  keys keep the local values (the parser's built-in 3/2/2s are synthesized
+  defaults for missing records, not forced overrides). A `probe=` triple in
+  TXT overrides mode/path/port (the https path is no longer ignored); when
+  absent, local `probe.mode/http_path/port` are used. `set-config` writes `managed=1`, making
+  `backends=` operator-owned; running nodes never re-add a removed node.
+  `interval` also paces lease renewal checks, so both the shared and the local
+  interval are capped at `(lease.ttl - cycle timeout)/2` (default
+  `(30s-13s)/2 = 8s`); `set-config` rejects larger values, `Config.Validate`
+  checks the combination at startup, and the agent clamps raw TXT edits and
+  warns only once per distinct bad value. In a cluster whose nodes use
+  different `lease.ttl` values, size it for the **smallest** TTL. Detection
+  time is roughly `fail x interval`.
 - **Split-brain**: two locks — lease claim CAS (§5.3) and lease prerequisite on
   every A write (§5.4). `TestStaleLeaderCannotOverwrite` proves a stale leader
   cannot overwrite the successor's record.
@@ -146,6 +162,8 @@ shared TXT (`gslb set-config`) and take effect on the next cycle.
   a hard crash leaves the A set untouched until the 30s lease expires and a
   peer takes over via CAS.
 - **All-backends-down**: the A RRset is deleted so clients fail fast (no stale IPs); it is re-created once backends recover.
+- **TSIG**: every request is signed and responses must be signed too; unsigned
+  responses are rejected instead of silently accepted.
 - **Transport**: classic DNS over UDP. Each query/UPDATE makes up to 3 attempts
   inside its timeout budget (same idea as `nsupdate`'s default UDP retry), so
   one lost datagram does not fail a cycle. Server RCODEs and TSIG failures are

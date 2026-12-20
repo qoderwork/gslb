@@ -217,6 +217,35 @@ func (c *Checker) Check(ctx context.Context, eps []updater.Candidate, port int, 
 	return res
 }
 
+// SetFailThreshold hot-updates only the consecutive-failure threshold
+// (shared TXT fail=). Values < 1 are ignored.
+func (c *Checker) SetFailThreshold(n int) {
+	if n < 1 {
+		return
+	}
+	c.mu.Lock()
+	c.failN = n
+	c.mu.Unlock()
+}
+
+// SetOKThreshold hot-updates only the recovery threshold (shared TXT ok=).
+// Values < 1 are ignored.
+func (c *Checker) SetOKThreshold(n int) {
+	if n < 1 {
+		return
+	}
+	c.mu.Lock()
+	c.okN = n
+	c.mu.Unlock()
+}
+
+// Thresholds returns the current failure/recovery thresholds.
+func (c *Checker) Thresholds() (failN, okN int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.failN, c.okN
+}
+
 // ConfigureHTTP sets HTTP probe options: method ("GET"/"HEAD"), whether to
 // skip TLS certificate verification (like curl -k) and whether any HTTP
 // response counts as reachable (network_ok semantics). Call before Check.
@@ -236,17 +265,22 @@ func (c *Checker) ConfigureHTTP(method string, tlsInsecure, acceptAnyStatus bool
 }
 
 // CheckWithConfig is a convenience wrapper that derives endpoint parameters
-// from the shared config (ports/mode/path are common to all candidates).
-func (c *Checker) CheckWithConfig(ctx context.Context, cfg *updater.SharedConfig, mode, path string) Result {
-	// Shared config carries the authoritative probe settings; the local yaml
-	// values are only fallbacks. Prefer shared values when present.
-	if cfg.ProbeMode != "" {
-		mode = cfg.ProbeMode
+// from the shared config. An explicit probe= triple in the TXT wins; when
+// absent, the local YAML mode/path/port remain in effect (the parser's
+// built-in defaults must not silently override them).
+func (c *Checker) CheckWithConfig(ctx context.Context, cfg *updater.SharedConfig, mode, path string, port int) Result {
+	if cfg.HasProbe {
+		if cfg.ProbeMode != "" {
+			mode = cfg.ProbeMode
+		}
+		if mode == "http" || mode == "https" {
+			path = cfg.ProbePath
+		}
+		if cfg.Port > 0 {
+			port = cfg.Port
+		}
 	}
-	if cfg.ProbePath != "" && mode == "http" {
-		path = cfg.ProbePath
-	}
-	return c.Check(ctx, cfg.Backends, cfg.Port, mode, path)
+	return c.Check(ctx, cfg.Backends, port, mode, path)
 }
 
 // checkOne performs one HTTP/TCP probe with its own bounded context.

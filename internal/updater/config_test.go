@@ -48,6 +48,34 @@ func TestParseSharedConfigTCP(t *testing.T) {
 	}
 }
 
+func TestParseSharedConfigPresenceMarkers(t *testing.T) {
+	// Only backends + ttl: tuning keys are absent, so markers stay false
+	// even though the value fields carry synthesized built-in defaults.
+	absent, err := ParseSharedConfig([]string{"backends=192.168.1.88", "ttl=30"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if absent.HasInterval || absent.HasFailN || absent.HasOKN || absent.HasProbe {
+		t.Errorf("markers must be false without tuning keys: %+v", absent)
+	}
+	present, err := ParseSharedConfig([]string{
+		"backends=192.168.1.88",
+		"ttl=30 interval=5 fail=4 ok=3 probe=https:/custom:9443",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !present.HasInterval || !present.HasFailN || !present.HasOKN || !present.HasProbe {
+		t.Errorf("markers must be true after explicit keys: %+v", present)
+	}
+	if present.Interval != 5*time.Second || present.FailN != 4 || present.OKN != 3 {
+		t.Errorf("explicit tuning not parsed: %s %d %d", present.Interval, present.FailN, present.OKN)
+	}
+	if present.ProbeMode != "https" || present.ProbePath != "/custom" || present.Port != 9443 {
+		t.Errorf("explicit probe not parsed: %s %s %d", present.ProbeMode, present.ProbePath, present.Port)
+	}
+}
+
 func TestParseSharedConfigRejectsBad(t *testing.T) {
 	tests := []struct {
 		name string

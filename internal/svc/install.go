@@ -118,37 +118,30 @@ func Install(cfg *config.Config, opt Options, stdout io.Writer) error {
 	}
 	_ = os.Chmod(cfg.Service.BinaryPath, 0o755)
 
-	// 2. config: never overwrite an existing installed config
+	// 2. config: never overwrite an existing installed config. Stage the
+	// NEW source config as .new (0640, service-owned) so an upgrade never
+	// leaves a world-readable copy of an inline TSIG key.
+	cfgData, err := newConfigData(cfg, opt)
+	if err != nil {
+		rollback.failed = true
+		return err
+	}
 	if _, err := os.Stat(cfg.Service.ConfigPath); err == nil {
 		newPath := cfg.Service.ConfigPath + ".new"
-		if err := copyFile(cfg.Service.ConfigPath, newPath, 0o644); err != nil {
+		if err := os.WriteFile(newPath, cfgData, 0o640); err != nil {
 			rollback.failed = true
-			return fmt.Errorf("backup config: %w", err)
+			return fmt.Errorf("stage new config: %w", err)
 		}
-		_, _ = fmt.Fprintf(stdout, "[WARN] Config exists at %s; kept as-is (template: %s)\n",
+		rollback.addRemove(newPath)
+		if err := chownTo(newPath, cfg.Service.User, cfg.Service.Group, 0o640); err != nil {
+			_, _ = fmt.Fprintf(stdout, "[WARN] chown %s failed: %v\n", newPath, err)
+		}
+		_, _ = fmt.Fprintf(stdout, "[WARN] Config exists at %s; kept as-is (new template: %s)\n",
 			cfg.Service.ConfigPath, newPath)
 	} else {
 		if err := os.MkdirAll(filepath.Dir(cfg.Service.ConfigPath), 0o755); err != nil {
 			rollback.failed = true
 			return err
-		}
-		var cfgData []byte
-		if opt.ConfigPath != "" && opt.ConfigPath != cfg.Service.ConfigPath {
-			if _, e := os.Stat(opt.ConfigPath); e == nil {
-				cfgData, err = os.ReadFile(opt.ConfigPath)
-				if err != nil {
-					rollback.failed = true
-					return fmt.Errorf("read source config: %w", err)
-				}
-			}
-		}
-		if cfgData == nil {
-			var buf strings.Builder
-			if err := config.WriteTemplate(&buf); err != nil {
-				rollback.failed = true
-				return err
-			}
-			cfgData = []byte(buf.String())
 		}
 		if err := os.WriteFile(cfg.Service.ConfigPath, cfgData, 0o640); err != nil {
 			rollback.failed = true
@@ -156,6 +149,10 @@ func Install(cfg *config.Config, opt Options, stdout io.Writer) error {
 		}
 		rollback.addRemove(cfg.Service.ConfigPath)
 	}
+	// Normalize the ACTIVE config on every install/upgrade: it may pre-date
+	// this installer, carry a stale owner after a service-user recreation, or
+	// hold an inline TSIG key with a loose mode. The staged .new file is
+	// normalized separately above. Best-effort like the other chown steps.
 	if err := chownTo(cfg.Service.ConfigPath, cfg.Service.User, cfg.Service.Group, 0o640); err != nil {
 		_, _ = fmt.Fprintf(stdout, "[WARN] chown config failed: %v\n", err)
 	}
@@ -272,6 +269,21 @@ func Uninstall(opt Options, stdout io.Writer, purge bool) error {
 	}
 	_, _ = fmt.Fprintln(stdout, "[INFO] Uninstall completed.")
 	return nil
+}
+
+// newConfigData returns the config to install: the source passed via --config
+// when available, otherwise the commented default template.
+func newConfigData(cfg *config.Config, opt Options) ([]byte, error) {
+	if opt.ConfigPath != "" && opt.ConfigPath != cfg.Service.ConfigPath {
+		if _, err := os.Stat(opt.ConfigPath); err == nil {
+			return os.ReadFile(opt.ConfigPath)
+		}
+	}
+	var buf strings.Builder
+	if err := config.WriteTemplate(&buf); err != nil {
+		return nil, err
+	}
+	return []byte(buf.String()), nil
 }
 
 func readState() (*InstallState, error) {
