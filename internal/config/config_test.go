@@ -353,3 +353,43 @@ func TestMetricsAndAlertValidation(t *testing.T) {
 		t.Fatalf("bad metrics/alert config should be rejected, got %v", err)
 	}
 }
+
+func TestMetricsListenMustBeLoopback(t *testing.T) {
+	for _, good := range []string{"127.0.0.1:9298", "127.1.2.3:9298", "[::1]:9298", "localhost:9298"} {
+		if !IsLoopbackListen(good) {
+			t.Errorf("IsLoopbackListen(%q) = false, want true", good)
+		}
+	}
+	for _, bad := range []string{":9298", "0.0.0.0:9298", "[::]:9298", "192.168.1.88:9298", "not-an-addr"} {
+		if IsLoopbackListen(bad) {
+			t.Errorf("IsLoopbackListen(%q) = true, want false", bad)
+		}
+	}
+	cfg := Default()
+	cfg.Site = "A"
+	cfg.NodeIP = "192.168.1.88"
+	cfg.Metrics.Listen = "0.0.0.0:9298"
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatalf("non-loopback metrics.listen must be rejected, got %v", err)
+	}
+}
+
+func TestSiteTagValidation(t *testing.T) {
+	cfg := Default()
+	cfg.NodeIP = "192.168.1.88"
+	for _, good := range []string{"A", "B", "LOCAL", "site-1", "a.b", "x"} {
+		cfg.Site = good
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("site %q should be valid: %v", good, err)
+		}
+	}
+	bad := []string{"a b", "a;b", "12345678901234567"}
+	for _, s := range bad {
+		cfg.Site = s
+		err := cfg.Validate()
+		if err == nil || !strings.Contains(err.Error(), "site") {
+			t.Errorf("site %q should be rejected, got %v", s, err)
+		}
+	}
+}

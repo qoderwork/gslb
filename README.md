@@ -147,6 +147,12 @@ after writing the real config.
 Set `site` / `node_ip` in `gslb.yaml` per node (A: `192.168.1.88`,
 B: `192.168.21.88`, `192.168.21.99`).
 
+**Clock sync is a prerequisite**: lease expiry is an absolute Unix timestamp
+and `_health` records are compared across nodes, so every node must run
+NTP/chrony (keep skew well under ~1s). `gslb check` and `gslb status` report
+peers whose `_health` timestamp differs from local time by more than 30s
+(`WARN: clock skew with ...`; `status --json` exposes `health.clock_skew`).
+
 ## Release and upgrade
 
 ```bash
@@ -157,6 +163,33 @@ The release contains `bin/gslb-linux-amd64`, `bin/gslb-linux-arm64`, `SHA256SUMS
 `gslb-<version>-upgrade.md` (per-node upgrade/rollback steps). Verify with `sha256sum -c SHA256SUMS`,
 then: stop, back up `/usr/local/bin/gslb`, install the new binary, `validate-config`, start; rollback is
 restoring the backup.
+
+### TSIG key rotation (maintenance window)
+
+gslb supports one TSIG key at a time, so rotation is a short, planned window
+(the zone is briefly not writable by anyone; the A record keeps its last value):
+
+1. **Prepare** on the DNS server: generate the new key (e.g. `dnssec-keygen`
+   or `gslb` key file format) and add a SECOND `key "<new-name>" { ... };` block
+   next to the old one; keep the old key's `allow-update { key "<old>"; };`
+   and temporarily add a second `allow-update` for the new key. Reload BIND
+   (`rndc reload`) and confirm both keys load.
+2. **Distribute** the new key file to all three agents as
+   `/etc/gslb/ha-dns-key.key.new` (`root:<service-user>` 0640).
+3. **Switch agents one at a time**, starting with standbys: move `.new` over
+   `ha-dns-key.key`, run `gslb validate-config`, `systemctl restart gslb`,
+   confirm `gslb check` passes. With mixed keys one node's writes are
+   rejected (NOTAUTH) until it switches, so keep the window short and do
+   standbys before the current leader.
+4. **Cut over the zone**: replace `allow-update { key "<old>"; };` with the
+   new key only, `rndc reload`, verify every node still passes `gslb check`.
+5. **Remove the old key** block from BIND and from any backups of the key
+   directory; record the rotation date.
+
+If a node cannot be updated in the window, do not cut over — restore the old
+`allow-update` (both keys stay valid) and retry later. There is no
+zero-downtime overlap yet; a future `fallback_keys` option would allow two
+credentials per agent.
 
 ## Operations
 
@@ -172,6 +205,10 @@ gslb set-config --backends '192.168.1.88@A,192.168.21.88@B,192.168.21.99@B' \
 # stop). A node still syncs its own @site to the TXT after changing local site
 # (event=site_synced; never adds/removes IPs), so no set-config rerun is needed.
 gslb once --json                  # one decision cycle; emits structured JSON result
+# NOTE: `once` is for troubleshooting only. If it is the lease owner it
+# claims/renews the lease (bumps the generation) and writes the A set, so
+# running it while the daemon is up can cause a needless failover blip;
+# the CAS locks still prevent split-brain.
 gslb health-purge [--all] [--max-age 1h]
                                   # purge stale (default older than 1h) or all _health RRs
 gslb uninstall [--purge]
@@ -184,8 +221,10 @@ gslb uninstall [--purge]
   `gslb_is_owner`, `gslb_lease_remaining_seconds`, `gslb_healthy_backends`, `gslb_down_backends`,
   `gslb_link_failure_sites`, `gslb_backends_configured`, `gslb_target_a_size`,
   `gslb_last_success_cycle_timestamp_seconds`, `gslb_process_start_timestamp_seconds`,
-  `gslb_cycles_total`, `gslb_cycles_failed_total`, `gslb_events_total{event="..."}`. It binds
-  loopback by default so a local Prometheus (or firewall rules) controls access.
+  `gslb_cycles_total`, `gslb_cycles_failed_total`, `gslb_events_total{event="..."}`. `listen`
+  must be a loopback address (`127.0.0.1:PORT` / `[::1]:PORT` / `localhost`): `/metrics` has no
+  authentication, so a non-loopback value is rejected by config validation. Scrape it locally or
+  put a reverse proxy/firewall in front.
 - **Alert webhook**: set `alert.url: "https://..."` to POST critical events as JSON
   (`event`/`node`/`message`/`time`/`attrs`). Default allow-list: `leader_lost`, `all_down`,
   `all_down_delete`, `readback_mismatch`, `cycle_failing`, `cycle_recovered`, `probe_blind`,

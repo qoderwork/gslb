@@ -761,6 +761,38 @@ type HealthRecord struct {
 	Down    []string
 }
 
+// ClockSkewWarnThreshold is the |now - peer timestamp| above which a peer's
+// _health record indicates unsynchronized clocks (lease expiry is an absolute
+// Unix timestamp, so a skewed node is a correctness risk, not just noise).
+const ClockSkewWarnThreshold = 30 * time.Second
+
+// ClockSkew describes a peer _health record whose timestamp differs from
+// local time by more than ClockSkewWarnThreshold.
+type ClockSkew struct {
+	Node string
+	Age  time.Duration // signed: positive = peer stamp is in the past
+}
+
+// ClockSkewPeers returns peers whose _health timestamps are further than
+// threshold from now. The local node's own record is ignored; malformed
+// records are skipped by ParseHealthRecords. A positive Age means the peer
+// stamped in the past (peer clock behind or record stale); a negative Age
+// means the peer clock is ahead of ours. Informational: never affects
+// freshness or the decision itself.
+func ClockSkewPeers(records []HealthRecord, localNode string, now time.Time, threshold time.Duration) []ClockSkew {
+	var out []ClockSkew
+	for _, r := range records {
+		if r.Node == "" || r.Node == localNode {
+			continue
+		}
+		age := now.Sub(r.At)
+		if age > threshold || age < -threshold {
+			out = append(out, ClockSkew{Node: r.Node, Age: age})
+		}
+	}
+	return out
+}
+
 // ParseHealthRecords parses _health TXT bodies of the form
 // "node=<ip> <unixMs> healthy=<ip,...> down=<ip,...>". Malformed records are
 // skipped. Freshness is a symmetric window: a record older than fresh is

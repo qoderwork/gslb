@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -386,6 +387,29 @@ func (c *Config) ValidateSharedInterval(d time.Duration) error {
 }
 
 // Validate checks the config is complete and internally consistent.
+// siteTagRE bounds the characters a site tag may use: it is spliced into a
+// "backends=ip@SITE" TXT record verbatim, so quotes, spaces and control
+// characters are rejected rather than escaped.
+var siteTagRE = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,16}$`)
+
+func isValidSiteTag(s string) bool { return siteTagRE.MatchString(s) }
+
+// IsLoopbackListen reports whether a host:port listen address is loopback
+// only (127.0.0.0/8, ::1, or the hostname "localhost"). Empty host (":9298")
+// or 0.0.0.0/:: means all interfaces and is NOT loopback: /metrics has no
+// authentication, so those are rejected by Validate.
+func IsLoopbackListen(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func (c *Config) Validate() error {
 	var errs []string
 	add := func(format string, args ...any) {
@@ -536,6 +560,8 @@ func (c *Config) Validate() error {
 	if c.Metrics.Listen != "" {
 		if _, _, err := net.SplitHostPort(c.Metrics.Listen); err != nil {
 			add("metrics.listen must be host:port or empty, got %q", c.Metrics.Listen)
+		} else if !IsLoopbackListen(c.Metrics.Listen) {
+			add("metrics.listen %q is not on a loopback address; /metrics has no authentication and would be reachable from the network (use 127.0.0.1:PORT or a firewall/reverse proxy in front)", c.Metrics.Listen)
 		}
 	}
 	if c.Alert.URL != "" {
@@ -549,6 +575,10 @@ func (c *Config) Validate() error {
 
 	if c.Site == "" {
 		add("site must not be empty (e.g. A or B)")
+	} else if !isValidSiteTag(c.Site) {
+		// Site is embedded in backends=ip@SITE TXT records; quote/space/
+		// control chars would break RR parsing (fail-closed) or be misread.
+		add("site %q must match ^[A-Za-z0-9_.-]{1,16}$ (letters, digits, _ . -, at most 16 chars)", c.Site)
 	}
 	if c.NodeIP == "" || net.ParseIP(c.NodeIP) == nil {
 		add("node_ip must be a valid IP, got %q", c.NodeIP)

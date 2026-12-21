@@ -808,6 +808,32 @@ func TestUntaggedBackendsAllDownStillDeletes(t *testing.T) {
 	}
 }
 
+// TestClockSkewPeers: peers whose _health timestamp is off by more than the
+// threshold are reported; own record and within-threshold peers are not.
+func TestClockSkewPeers(t *testing.T) {
+	now := time.Now()
+	records := []HealthRecord{
+		{Node: "192.168.1.88", At: now},                         // local node: ignored
+		{Node: "192.168.21.99", At: now.Add(-10 * time.Second)}, // within threshold
+		{Node: "192.168.21.88", At: now.Add(-2 * time.Minute)},  // behind (old stamp)
+		{Node: "192.168.1.99", At: now.Add(5 * time.Minute)},    // ahead (peer clock fast)
+	}
+	skew := ClockSkewPeers(records, "192.168.1.88", now, ClockSkewWarnThreshold)
+	if len(skew) != 2 {
+		t.Fatalf("skew = %+v, want 2", skew)
+	}
+	byNode := map[string]time.Duration{}
+	for _, s := range skew {
+		byNode[s.Node] = s.Age
+	}
+	if byNode["192.168.21.88"] <= 0 {
+		t.Errorf("192.168.21.88 age = %v, want positive (stamp in the past)", byNode["192.168.21.88"])
+	}
+	if byNode["192.168.1.99"] >= 0 {
+		t.Errorf("192.168.1.99 age = %v, want negative (stamp in the future)", byNode["192.168.1.99"])
+	}
+}
+
 func cycleHasEvent(res *CycleResult, name string) bool {
 	if res == nil {
 		return false

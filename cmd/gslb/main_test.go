@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,7 +17,25 @@ import (
 	"gslb/internal/config"
 	"gslb/internal/dnscli"
 	"gslb/internal/dnscli/dnsctest"
+	"gslb/internal/updater"
 )
+
+// captureStdout runs fn with os.Stdout redirected and returns what it wrote.
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	runErr := fn()
+	os.Stdout = old
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	_ = r.Close()
+	return string(out), runErr
+}
 
 func TestLoadConfigForInstallMissingFileUsesDefault(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "absent", "gslb.yaml")
@@ -284,4 +304,129 @@ dns:
 			t.Fatalf("template notice missing: %s", out.String())
 		}
 	})
+}
+
+// TestBackendViewJSONContract fixes the --json shape of backends:
+// [{"ip":"...","site":"..."}] with lowercase keys (not Go field names).
+func TestBackendViewJSONContract(t *testing.T) {
+	views := backendViews([]updater.Candidate{
+		{IP: "192.168.1.88", Site: "LOCAL"},
+		{IP: "172.16.9.20", Site: ""},
+	})
+	b, err := json.Marshal(views)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"ip":"192.168.1.88","site":"LOCAL"},{"ip":"172.16.9.20","site":""}]`
+	if string(b) != want {
+		t.Fatalf("backends JSON = %s, want %s", b, want)
+	}
+	if strings.Contains(string(b), `"IP"`) || strings.Contains(string(b), `"Site"`) {
+		t.Fatalf("Go field names leaked into JSON: %s", b)
+	}
+	// Empty list must marshal as [] not null (same as before).
+	if b, _ := json.Marshal(backendViews(nil)); string(b) != "[]" {
+		t.Fatalf("empty backends JSON = %s, want []", b)
+	}
+}
+
+// TestStatusAndConfigShowJSONUseBackendDTO runs status/config-show --json
+// against the in-process authoritative server and checks the contract.
+func TestStatusAndConfigShowJSONUseBackendDTO(t *testing.T) {
+	const secret = "dGVzdC1zZWNyZXQ="
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", secret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@LOCAL,172.16.9.20@REMOTE ttl=30 interval=2 fail=3 ok=2 probe=https:/nginxHealth:1443 managed=1")
+	now := time.Now()
+	srv.SeedTXT("_health.nms.ha.com.",
+		"node=192.168.21.99 "+fmt.Sprintf("%d", now.UnixMilli())+" healthy=192.168.21.99 down=")
+	cfgPath := filepath.Join(t.TempDir(), "gslb.yaml")
+	yaml := fmt.Sprintf(`site: LOCAL
+node_ip: 192.168.1.88
+dns:
+  server: %s
+  zone: nms.ha.com.
+  key_name: ha-dns-key.
+  key: %s
+`, srv.Addr, secret)
+	if err := os.WriteFile(cfgPath, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, cmd := range []struct {
+		name string
+		args []string
+		fn   func([]string) error
+	}{
+		{"status", []string{"--config", cfgPath, "--json"}, cmdStatus},
+		{"config-show", []string{"--config", cfgPath}, cmdConfigShow}, // always JSON
+	} {
+		out, err := captureStdout(t, func() error { return cmd.fn(cmd.args) })
+		if err != nil {
+			t.Fatalf("%s: %v", cmd.name, err)
+		}
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(out), &doc); err != nil {
+			t.Fatalf("%s output not JSON: %v\n%s", cmd.name, err, out)
+		}
+		var backends []struct {
+			IP   string `json:"ip"`
+			Site string `json:"site"`
+		}
+		if err := json.Unmarshal(doc["backends"], &backends); err != nil {
+			t.Fatalf("%s backends: %v\n%s", cmd.name, err, out)
+		}
+		if len(backends) != 2 || backends[0].IP != "192.168.1.88" || backends[0].Site != "LOCAL" ||
+			backends[1].IP != "172.16.9.20" || backends[1].Site != "REMOTE" {
+			t.Fatalf("%s backends = %+v\n%s", cmd.name, backends, out)
+		}
+		if strings.Contains(out, `"IP"`) || strings.Contains(out, `"Site"`) {
+			t.Fatalf("%s leaks Go field names:\n%s", cmd.name, out)
+		}
+	}
+}
+
+// TestStatusClockSkewWarn: a peer _health stamp 2 minutes in the past is
+// reported in the JSON view and as a WARN line in text output.
+func TestStatusClockSkewWarn(t *testing.T) {
+	const secret = "dGVzdC1zZWNyZXQ="
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", secret)
+	now := time.Now()
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@LOCAL ttl=30")
+	srv.SeedTXT("_health.nms.ha.com.",
+		"node=192.168.21.99 "+fmt.Sprintf("%d", now.Add(-2*time.Minute).UnixMilli())+" healthy=192.168.21.99 down=")
+	cfgPath := filepath.Join(t.TempDir(), "gslb.yaml")
+	yaml := fmt.Sprintf(`site: LOCAL
+node_ip: 192.168.1.88
+dns:
+  server: %s
+  zone: nms.ha.com.
+  key_name: ha-dns-key.
+  key: %s
+`, srv.Addr, secret)
+	if err := os.WriteFile(cfgPath, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jsonOut, err := captureStdout(t, func() error { return cmdStatus([]string{"--config", cfgPath, "--json"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Health struct {
+			ClockSkew []clockSkewView `json:"clock_skew"`
+		} `json:"health"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &doc); err != nil {
+		t.Fatalf("json: %v\n%s", err, jsonOut)
+	}
+	if len(doc.Health.ClockSkew) != 1 || doc.Health.ClockSkew[0].Node != "192.168.21.99" ||
+		doc.Health.ClockSkew[0].SkewMilliseconds < 60000 {
+		t.Fatalf("clock_skew = %+v, want one entry for 192.168.21.99\n%s", doc.Health.ClockSkew, jsonOut)
+	}
+	textOut, err := captureStdout(t, func() error { return cmdStatus([]string{"--config", cfgPath}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(textOut, "WARN: clock skew with 192.168.21.99") {
+		t.Fatalf("text status missing clock skew warning:/n%s", textOut)
+	}
 }

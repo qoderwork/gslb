@@ -207,10 +207,16 @@ func (c *Collector) Serve(addr string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
+	// Every timeout is bounded: /metrics writes a few KiB from memory, so a
+	// slow or stalled scraper must never pin a goroutine/connection.
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           c.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    16 << 10,
 	}
 	go func() { _ = srv.Serve(ln) }()
 	return func() {

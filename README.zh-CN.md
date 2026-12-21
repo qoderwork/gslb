@@ -130,6 +130,32 @@ install 会先做一次离线 TSIG 预检（密钥可解码且与 `key_name`/算
 在 `gslb.yaml` 中按节点设置 `site` / `node_ip`（A：`192.168.1.88`，
 B：`192.168.21.88`、`192.168.21.99`）。
 
+**时钟同步是前置条件**：租约到期时间是绝对 Unix 时间戳、`_health` 记录跨节点比较，各节点
+必须运行 NTP/chrony（偏差保持远小于 1s）。`gslb check` 与 `gslb status` 会对 `_health`
+时间戳与本机时间相差超过 30s 的对端输出提示（`WARN: clock skew with ...`；
+`status --json` 的 `health.clock_skew` 字段）。
+
+### TSIG 密钥轮换（维护窗口）
+
+gslb 同一时刻只支持一个 TSIG key，因此轮换需要一个短维护窗口（窗口内 zone 暂停可写，
+A 记录保持最后一次值）：
+
+1. **DNS 侧准备**：生成新 key（`dnssec-keygen` 或 gslb 的 key 文件格式），在 BIND 中与旧 key
+   并列添加 `key "<new-name>" { ... };`；`allow-update` 暂时同时允许新旧两个 key
+   （两条 `allow-update { key "<old>"; };` / `allow-update { key "<new>"; };`），
+   `rndc reload` 并确认两个 key 均加载。
+2. **分发**：把新 key 文件放到三个 agent 的 `/etc/gslb/ha-dns-key.key.new`
+   （`root:<service-user>` 0640）。
+3. **逐台切换 agent**，先 standby：把 `.new` 覆盖 `ha-dns-key.key`，
+   `gslb validate-config` → `systemctl restart gslb` → `gslb check` 通过。
+   混用密钥时未切换节点的写入会被拒（NOTAUTH），所以窗口要短，且先切 standby 再切
+   当前 leader。
+4. **收口 BIND**：`allow-update` 只留新 key，`rndc reload`，三台 `gslb check` 全部通过。
+5. **删除旧 key**（BIND 配置与 key 目录备份），记录轮换日期。
+
+窗口内如有节点来不及切换，不要收口：恢复旧 `allow-update`（两个 key 都保留）改期再轮换。
+目前没有零停机双密钥重叠，后续 `fallback_keys` 支持后再做。
+
 ## 发布与升级
 
 ```bash
@@ -153,6 +179,8 @@ gslb set-config --backends '192.168.1.88@A,192.168.21.88@B,192.168.21.99@B' \
 # 摘节点直接改 --backends 列表即可，无需先停服务。
 # 节点改本地 site 后会自动把自己那条的 @site 同步到 TXT（不增删 IP），无需重跑 set-config。
 gslb once --json                  # 跑一个决策周期，输出结构化 JSON 结果
+# 注意：once 仅用于排障。若它是租约持有者会抢占/续约（generation 递增）并写 A，
+# daemon 在跑时手工执行可能造成一次无意义的主备抖动；CAS 双锁仍保证不会脑裂。
 gslb health-purge [--all] [--max-age 1h]
                                   # 清理超期（默认 >1h）或全部 _health 记录
 gslb uninstall [--purge]
@@ -164,8 +192,9 @@ gslb uninstall [--purge]
   `GET /metrics` 暴露 Prometheus 文本格式（标准库实现，无新依赖）：`gslb_is_owner`、`gslb_lease_remaining_seconds`、
   `gslb_healthy_backends`、`gslb_down_backends`、`gslb_link_failure_sites`、`gslb_backends_configured`、
   `gslb_target_a_size`、`gslb_last_success_cycle_timestamp_seconds`、`gslb_process_start_timestamp_seconds`、
-  `gslb_cycles_total`、`gslb_cycles_failed_total`、`gslb_events_total{event="..."}`。默认只绑 loopback，由本机
-  Prometheus 抓取或防火墙控制访问。
+  `gslb_cycles_total`、`gslb_cycles_failed_total`、`gslb_events_total{event="..."}`。`listen` 只能填
+  loopback 地址（`127.0.0.1:PORT` / `[::1]:PORT` / `localhost`）：`/metrics` 没有鉴权，非 loopback 会被配置校验
+  直接拒绝；需要跨机抓取时在前面加反代/防火墙。
 - **告警 webhook**：配置 `alert.url: "https://..."` 后，关键事件会以 JSON（`event`/`node`/`message`/`time`/`attrs`）
   POST 到该地址；默认只发 `leader_lost`、`all_down`、`all_down_delete`、`readback_mismatch`、`cycle_failing`、
   `cycle_recovered`、`probe_blind`、`link_failure`、`health_read_error`，可用 `alert.events` 覆盖。发送走有界内存队列

@@ -358,6 +358,19 @@ func cmdCheck(args []string) error {
 	}
 	fmt.Printf("check OK: server=%s zone=%s node=%s@%s\n",
 		cfg.DNS.Server, cfg.DNS.Zone, cfg.NodeIP, cfg.Site)
+	// Clock dependency hint: lease expiry is an absolute Unix timestamp and
+	// _health timestamps are compared across nodes, so NTP/chrony is required.
+	// Report peers whose _health stamps differ from local time by > threshold.
+	if cfg.DNS.HealthTxt != "" {
+		if res, err := c.QueryTXT(ctx, cfg.DNS.HealthTxt); err == nil {
+			now := time.Now()
+			recs := agent.ParseHealthRecords(res.Strings, now, statusHealthFreshWindow(cfg))
+			for _, k := range agent.ClockSkewPeers(recs, cfg.NodeIP, now, agent.ClockSkewWarnThreshold) {
+				fmt.Printf("WARN: clock skew with %s: peer timestamp is %+dms from local time; check NTP/chrony on both nodes\n",
+					k.Node, k.Age.Milliseconds())
+			}
+		}
+	}
 	return nil
 }
 
@@ -430,8 +443,14 @@ func cmdStatus(args []string) error {
 		res, hErr := c.QueryTXT(ctx, cfg.DNS.HealthTxt)
 		switch {
 		case hErr == nil:
-			healthView["records"] = buildHealthStatusViews(
-				agent.ParseHealthRecords(res.Strings, time.Now(), statusHealthFreshWindow(cfg)))
+			now := time.Now()
+			recs := agent.ParseHealthRecords(res.Strings, now, statusHealthFreshWindow(cfg))
+			healthView["records"] = buildHealthStatusViews(recs)
+			// Peer clock skew hint: lease expiry is an absolute Unix time, so
+			// unsynchronized clocks among nodes are a correctness risk.
+			if skew := agent.ClockSkewPeers(recs, cfg.NodeIP, now, agent.ClockSkewWarnThreshold); len(skew) > 0 {
+				healthView["clock_skew"] = skewViews(skew)
+			}
 		case dnscli.IsNXDomain(hErr):
 			// No health records published yet; keep the empty view.
 		default:
@@ -449,7 +468,7 @@ func cmdStatus(args []string) error {
 		"lease_generation": leaseGen,
 		"lease_raw":        ownerTxt,
 		"is_owner":         isOwner,
-		"backends":         backends,
+		"backends":         backendViews(backends),
 		"current_a":        aSet,
 		"shared_config":    sharedTxt,
 		"health":           healthView,
@@ -464,7 +483,27 @@ func cmdStatus(args []string) error {
 	fmt.Printf("A set:   %v\n", aSet)
 	fmt.Printf("backends: %d (%v)\n", len(backends), backends)
 	printHealthStatus(healthView)
+	if skews, ok := healthView["clock_skew"].([]clockSkewView); ok {
+		for _, k := range skews {
+			fmt.Printf("WARN: clock skew with %s: peer timestamp is %+dms from local time (> %s); check NTP/chrony on both nodes\n",
+				k.Node, k.SkewMilliseconds, agent.ClockSkewWarnThreshold)
+		}
+	}
 	return nil
+}
+
+// clockSkewView is the JSON shape of one skewed peer _health timestamp.
+type clockSkewView struct {
+	Node             string `json:"node"`
+	SkewMilliseconds int64  `json:"skew_ms"`
+}
+
+func skewViews(skew []agent.ClockSkew) []clockSkewView {
+	out := make([]clockSkewView, 0, len(skew))
+	for _, k := range skew {
+		out = append(out, clockSkewView{Node: k.Node, SkewMilliseconds: k.Age.Milliseconds()})
+	}
+	return out
 }
 
 // leaseIsOwner reports whether the local node currently holds a live lease.
@@ -481,6 +520,23 @@ func statusHealthFreshWindow(cfg *config.Config) time.Duration {
 		fresh = 4 * time.Second
 	}
 	return fresh
+}
+
+// backendView is the stable JSON shape of one backend candidate:
+// {"ip":"...","site":"..."} (snake_case/lowercase, consistent with the rest
+// of the --json output). The internal updater.Candidate has no JSON tags and
+// would otherwise leak Go field names ("IP"/"Site").
+type backendView struct {
+	IP   string `json:"ip"`
+	Site string `json:"site"`
+}
+
+func backendViews(list []updater.Candidate) []backendView {
+	out := make([]backendView, 0, len(list))
+	for _, c := range list {
+		out = append(out, backendView{IP: c.IP, Site: c.Site})
+	}
+	return out
 }
 
 // healthStatusView is the JSON/text representation of one parsed _health record.
@@ -552,7 +608,7 @@ func cmdConfigShow(args []string) error {
 	}
 	out := map[string]any{
 		"shared_config": txt.Strings,
-		"backends":      shared.Backends,
+		"backends":      backendViews(shared.Backends),
 		"current_a":     ips,
 	}
 	enc := json.NewEncoder(os.Stdout)

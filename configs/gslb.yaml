@@ -97,6 +97,8 @@ watchdog:
   seconds: 15
 
 # Optional Prometheus /metrics endpoint. Leave listen empty to disable.
+# listen must be a loopback address (e.g. "127.0.0.1:9298"): /metrics has no
+# authentication, so a non-loopback address is rejected by validation.
 metrics:
   listen: ""
 
