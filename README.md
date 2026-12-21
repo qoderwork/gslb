@@ -137,7 +137,12 @@ journalctl -u gslb -f
 The daemon runs as `gslb` via systemd (not in the NMS compose stack), so an
 NMS container restart cannot stop DNS failover. `install` keeps an existing
 `/etc/gslb/gslb.yaml` (writes a `.new` template instead) and rolls back on
-any failure.
+any failure. When the source `--config` file exists, install first runs an
+offline TSIG preflight (key decodes and matches `key_name`/algorithm) so a bad
+key fails the install instead of crash-looping the service; pass
+`--skip-key-check` to bypass it. A fresh-host template install (no source
+config yet) skips the preflight with a hint to run `gslb validate-config`
+after writing the real config.
 
 Set `site` / `node_ip` in `gslb.yaml` per node (A: `192.168.1.88`,
 B: `192.168.21.88`, `192.168.21.99`).

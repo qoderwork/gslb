@@ -121,7 +121,11 @@ journalctl -u gslb -f
 
 守护进程以 `gslb` 用户由 systemd 运行（不在 NMS compose 栈内），因此 NMS
 容器重启不会停掉 DNS 故障切换。`install` 会保留已有的 `/etc/gslb/gslb.yaml`
-（另写 `.new` 模板），任一步失败自动回滚。
+（另写 `.new` 模板），任一步失败自动回滚。当源 `--config` 文件存在时，
+install 会先做一次离线 TSIG 预检（密钥可解码且与 `key_name`/算法匹配），
+避免坏密钥装完后服务 crash-loop；可用 `--skip-key-check` 跳过。全新机器
+模板安装（尚无源配置文件）会跳过预检并提示在写入正式配置后执行
+`gslb validate-config`。
 
 在 `gslb.yaml` 中按节点设置 `site` / `node_ip`（A：`192.168.1.88`，
 B：`192.168.21.88`、`192.168.21.99`）。

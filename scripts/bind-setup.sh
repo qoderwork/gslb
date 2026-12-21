@@ -35,6 +35,12 @@ ZONE_FILE="${ZONE_DIR}/db.${ZONE}"
 CHANGED=0
 mkdir -p "${CONF_DIR}" "${ZONE_DIR}"
 
+# Resolve the in-container bind user once, before any chown. The TSIG key and
+# zone file are bind-mounted from the host, so their host-side ownership must
+# match the uid/gid named drops to inside the container.
+UID_BIND=$(docker exec "${CONTAINER}" id -u bind 2>/dev/null || echo 100)
+GID_BIND=$(docker exec "${CONTAINER}" id -g bind 2>/dev/null || echo 101)
+
 if [ ! -f "${CONF_DIR}/named.conf" ] && [ -z "${ALLOW_ANY_DIR:-}" ]; then
     echo "ERROR: ${CONF_DIR}/named.conf not found (expected bind9 compose at ${BIND_DIR})" >&2
     exit 1
@@ -59,12 +65,17 @@ key "${KEY_NAME}" {
     secret "${SECRET}";
 };
 EOF
-    chmod 0644 "${KEYFILE}"
     CHANGED=1
     echo "  generated: ${KEYFILE}"
 else
     echo "  reusing existing: ${KEYFILE}"
 fi
+# The TSIG secret must never be world-readable on the Docker host. Normalize
+# ownership/mode for BOTH newly generated and reused keys: older script
+# releases left keys as 0644 root:root. The container bind user is the owner.
+chown "${UID_BIND}:${GID_BIND}" "${KEYFILE}"
+chmod 0640 "${KEYFILE}"
+echo "  permissions: ${UID_BIND}:${GID_BIND} 0640"
 
 echo "[2/5] Zone include ${INCLUDE_FILE}"
 if [ ! -f "${INCLUDE_FILE}" ] || ! grep -qF "zone \"${ZONE}\"" "${INCLUDE_FILE}"; then
@@ -109,8 +120,6 @@ EOF
 else
     echo "  already exists, kept"
 fi
-UID_BIND=$(docker exec "${CONTAINER}" id -u bind 2>/dev/null || echo 100)
-GID_BIND=$(docker exec "${CONTAINER}" id -g bind 2>/dev/null || echo 101)
 chown "${UID_BIND}:${GID_BIND}" "${ZONE_FILE}"
 chmod 0644 "${ZONE_FILE}"
 
@@ -139,8 +148,8 @@ if command -v dig >/dev/null 2>&1; then
 fi
 
 echo "DONE."
-echo "Key file for gslb agents (copy to /etc/gslb/${KEY_BARE}.key, 0640 root:gslb):"
-echo "  ${KEYFILE}"
+echo "Key file for gslb agents (copy to /etc/gslb/${KEY_BARE}.key, 0640 root:<service-user>):"
+echo "  ${KEYFILE} (BIND-side normalized to ${UID_BIND}:${GID_BIND} 0640)"
 echo
 echo "Optional: seed shared config TXT (on this host, nsupdate):"
 echo "  nsupdate -k ${KEYFILE} <<'EOF'"

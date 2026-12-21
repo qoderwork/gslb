@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"gslb/internal/config"
 	"gslb/internal/dnscli"
 	"gslb/internal/dnscli/dnsctest"
 )
@@ -199,4 +201,87 @@ func TestMetricsCommandRejectsEmptyListen(t *testing.T) {
 		!strings.Contains(err.Error(), "metrics.listen") {
 		t.Fatalf("empty metrics.listen should error, got %v", err)
 	}
+}
+
+func TestPreflightInstallKey(t *testing.T) {
+	const validSecret = "dGVzdC1zZWNyZXQ="
+
+	t.Run("valid inline key passes offline", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "gslb.yaml")
+		yaml := fmt.Sprintf(`site: A
+node_ip: 192.168.1.88
+dns:
+  server: 127.0.0.1:53
+  zone: nms.ha.com.
+  key_name: ha-dns-key.
+  key: %s
+`, validSecret)
+		if err := os.WriteFile(p, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfigForInstall(p)
+		if err != nil {
+			t.Fatalf("load: %v", err)
+		}
+		var out bytes.Buffer
+		if err := preflightInstallKey(p, cfg, false, &out); err != nil {
+			t.Fatalf("preflight with valid key: %v\n%s", err, out.String())
+		}
+		if !strings.Contains(out.String(), "TSIG preflight OK") {
+			t.Fatalf("output missing success line: %s", out.String())
+		}
+	})
+
+	t.Run("invalid secret fails with remediation hint", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "gslb.yaml")
+		yaml := `site: A
+node_ip: 192.168.1.88
+dns:
+  server: 127.0.0.1:53
+  zone: nms.ha.com.
+  key_name: ha-dns-key.
+  key: "!!!not-base64!!!"
+`
+		if err := os.WriteFile(p, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfigForInstall(p)
+		if err != nil {
+			t.Fatalf("undecodable secret is not a Validate() error: %v", err)
+		}
+		var out bytes.Buffer
+		err = preflightInstallKey(p, cfg, false, &out)
+		if err == nil || !strings.Contains(err.Error(), "pre-install TSIG preflight failed") {
+			t.Fatalf("want wrapped preflight error, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "--skip-key-check") {
+			t.Fatalf("error must mention the escape hatch, got %v", err)
+		}
+	})
+
+	t.Run("skip flag bypasses even broken key", func(t *testing.T) {
+		cfg := config.Default()
+		var out bytes.Buffer
+		if err := preflightInstallKey(filepath.Join(t.TempDir(), "gslb.yaml"), cfg, true, &out); err != nil {
+			t.Fatalf("skip must bypass preflight: %v", err)
+		}
+		if !strings.Contains(out.String(), "skipped") {
+			t.Fatalf("skip notice missing: %s", out.String())
+		}
+	})
+
+	t.Run("missing source config is a template install", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "absent", "gslb.yaml")
+		cfg, err := loadConfigForInstall(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := preflightInstallKey(p, cfg, false, &out); err != nil {
+			t.Fatalf("template install must pass preflight: %v", err)
+		}
+		if !strings.Contains(out.String(), "default template") {
+			t.Fatalf("template notice missing: %s", out.String())
+		}
+	})
 }

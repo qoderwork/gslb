@@ -110,6 +110,7 @@ Install options:
   --no-start         Do not start the service after install
   --no-enable        Do not enable at boot
   --create-user      Create the service user if missing
+  --skip-key-check   Skip the pre-install TSIG key validation
 
 Notes:
   --config is the SOURCE config; install copies it to service.config_path
@@ -628,6 +629,39 @@ func loadConfigForInstall(path string) (*config.Config, error) {
 	return nil, fmt.Errorf("refusing to install with invalid config %s: %w (fix it, or move/remove the file for a fresh-host template install)", path, err)
 }
 
+// preflightInstallKey validates TSIG material before an install that starts
+// the service, so a bad key/algorithm fails the install instead of causing a
+// systemd restart loop. It is offline (constructs the signer, sends no DNS
+// query). Fresh-host template installs (no source config file yet) and
+// explicit --skip-key-check are allowed through.
+func preflightInstallKey(configPath string, cfg *config.Config, skip bool, out io.Writer) error {
+	if skip {
+		_, _ = fmt.Fprintln(out, "[INFO] TSIG preflight skipped (--skip-key-check)")
+		return nil
+	}
+	_, statErr := os.Stat(configPath)
+	switch {
+	case statErr == nil:
+		// Existing source config: validate its TSIG material below.
+	case errors.Is(statErr, fs.ErrNotExist):
+		// Fresh-host template install; no key exists on disk yet.
+		_, _ = fmt.Fprintln(out, "[INFO] No source config file; installing the default template without TSIG preflight.")
+		_, _ = fmt.Fprintln(out, "[INFO] After writing /etc/gslb/gslb.yaml and the key, run: gslb validate-config && systemctl restart gslb")
+		return nil
+	default:
+		// Permission or other filesystem error must not masquerade as a
+		// template install.
+		return fmt.Errorf("cannot stat config %s: %w", configPath, statErr)
+	}
+	c, err := newDNSClient(cfg)
+	if err != nil {
+		return fmt.Errorf("pre-install TSIG preflight failed: %w; fix the key/config and rerun, verify with `gslb validate-config`, or pass --skip-key-check", err)
+	}
+	name, alg := c.KeyInfo()
+	_, _ = fmt.Fprintf(out, "[INFO] TSIG preflight OK: name=%s algorithm=%s\n", name, alg)
+	return nil
+}
+
 func cmdInstall(args []string) error {
 	fs, path := newFlags("install")
 	user := fs.String("user", "", "service user")
@@ -636,11 +670,15 @@ func cmdInstall(args []string) error {
 	noStart := fs.Bool("no-start", false, "do not start after install")
 	noEnable := fs.Bool("no-enable", false, "do not enable at boot")
 	createUser := fs.Bool("create-user", false, "create service user if missing")
+	skipKeyCheck := fs.Bool("skip-key-check", false, "skip pre-install TSIG key validation")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	cfg, err := loadConfigForInstall(*path)
 	if err != nil {
+		return err
+	}
+	if err := preflightInstallKey(*path, cfg, *skipKeyCheck, os.Stdout); err != nil {
 		return err
 	}
 	return svc.Install(cfg, svc.Options{

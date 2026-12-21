@@ -10,3 +10,13 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+
+  # Keep Go modules current, especially golang.org/x/* security fixes.
+  - package-ecosystem: gomod
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      go-deps:
+        patterns: ["*"]
