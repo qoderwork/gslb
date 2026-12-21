@@ -7,11 +7,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -47,6 +51,10 @@ func main() {
 		err = cmdCheck(args)
 	case "config-show":
 		err = cmdConfigShow(args)
+	case "status":
+		err = cmdStatus(args)
+	case "health-purge":
+		err = cmdHealthPurge(args)
 	case "set-config":
 		err = cmdSetConfig(args)
 	case "install":
@@ -80,6 +88,9 @@ Usage:
   gslb once           [--config PATH] [--json]     Run one decision cycle
   gslb check          [--config PATH]              Verify DNS/key/config
   gslb config-show    [--config PATH]              Show shared TXT config + A set
+  gslb status         [--config PATH] [--json]     Show owner, lease, A set, backends
+  gslb health-purge   [--config PATH] [--all] [--max-age D]
+                                                   Purge stale _health records (default age 1h)
   gslb set-config     [--config PATH] --backends IP@SITE,... [--ttl N] [...]
   gslb validate-config [--config PATH]             Validate local config
   gslb install        [--config PATH] [options]    Install systemd service (root)
@@ -119,8 +130,8 @@ func load(path string) (*config.Config, error) {
 }
 
 func newDNSClient(cfg *config.Config) (*dnscli.Client, error) {
-	return dnscli.NewWithOptions(cfg.DNS.Server, cfg.DNS.KeyName, cfg.DNS.KeyFile,
-		cfg.DNS.Key, cfg.DNS.Algorithm, 2*time.Second)
+	return dnscli.NewWithOptionsServers(cfg.DNS.ServerList(), cfg.DNS.KeyName, cfg.DNS.KeyFile,
+		cfg.DNS.Key, cfg.DNS.Algorithm, cfg.DNS.TimeoutOrDefault())
 }
 
 func cmdRun(args []string) error {
@@ -184,15 +195,77 @@ func cmdOnce(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := a.Cycle(context.Background()); err != nil {
+	// Bound the one-shot cycle by the same worst-case budget as `run`
+	// (watchdog.seconds - 2s), so a black-holed DNS server cannot hang a
+	// manual `gslb once` indefinitely.
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.CycleTimeout())
+	defer cancel()
+	cycleErr := a.Cycle(ctx)
+	if *asJSON {
+		// Emit the structured round result even when the cycle returned an
+		// error: the payload carries the error string and captured events,
+		// while the non-nil error below still sets the process exit code.
+		if res := a.LastCycleResult(); res != nil {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			if encErr := enc.Encode(res); encErr != nil {
+				return encErr
+			}
+		}
+	}
+	if cycleErr != nil {
+		return cycleErr
+	}
+	if !*asJSON {
+		fmt.Println("cycle completed")
+	}
+	return nil
+}
+
+// cmdHealthPurge manually removes stale (or all) _health TXT RRs for retired
+// nodes. It never touches any other RRset and uses exact-RDATA deletes, so
+// sibling records are preserved.
+func cmdHealthPurge(args []string) error {
+	fs, path := newFlags("health-purge")
+	purgeAll := fs.Bool("all", false, "delete all _health records, not only stale ones")
+	maxAge := fs.Duration("max-age", time.Hour, "purge records whose |age| exceeds this duration")
+	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *asJSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(map[string]string{"result": "cycle completed"})
+	if *maxAge <= 0 {
+		return fmt.Errorf("--max-age must be > 0")
 	}
-	fmt.Println("cycle completed")
+	cfg, err := load(*path)
+	if err != nil {
+		return err
+	}
+	c, err := newDNSClient(cfg)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	res, err := c.QueryTXT(ctx, cfg.DNS.HealthTxt)
+	switch {
+	case dnscli.IsNXDomain(err):
+		fmt.Println("no _health records (NXDOMAIN); nothing to purge")
+		return nil
+	case err != nil:
+		return fmt.Errorf("read health TXT: %w", err)
+	}
+	bodies := agent.SelectStaleHealthBodies(res.Strings, time.Now(), *maxAge, *purgeAll)
+	if len(bodies) == 0 {
+		fmt.Printf("no _health records selected (all=%v max_age=%s)\n", *purgeAll, *maxAge)
+		return nil
+	}
+	for _, b := range bodies {
+		fmt.Printf("purge: %s\n", b)
+	}
+	if err := agent.DeleteHealthRecords(ctx, c, cfg.DNS.HealthTxt, cfg.DNS.Zone, bodies); err != nil {
+		return fmt.Errorf("delete health records: %w", err)
+	}
+	fmt.Printf("purged %d _health record(s)\n", len(bodies))
 	return nil
 }
 
@@ -220,6 +293,169 @@ func cmdCheck(args []string) error {
 	fmt.Printf("check OK: server=%s zone=%s node=%s@%s\n",
 		cfg.DNS.Server, cfg.DNS.Zone, cfg.NodeIP, cfg.Site)
 	return nil
+}
+
+func cmdStatus(args []string) error {
+	fs, path := newFlags("status")
+	asJSON := fs.Bool("json", false, "output as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := load(*path)
+	if err != nil {
+		return err
+	}
+	c, err := newDNSClient(cfg)
+	if err != nil {
+		return err
+	}
+	// Bound the serial read-only queries; a hung DNS must not hang status forever.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	sharedTxt := []string{}
+	backends := []updater.Candidate{}
+	if txt, err := c.QueryTXT(ctx, cfg.DNS.ConfigTxt); err == nil {
+		sharedTxt = txt.Strings
+		if s, perr := updater.ParseSharedConfig(txt.Strings); perr == nil {
+			backends = s.Backends
+		}
+	} else if !dnscli.IsNXDomain(err) {
+		return fmt.Errorf("read config TXT: %w", err)
+	}
+
+	var aSet []string
+	if ips, err := c.QueryA(ctx, cfg.DNS.ServiceName); err == nil {
+		aSet = ips
+	} else if !dnscli.IsNXDomain(err) {
+		return fmt.Errorf("read A: %w", err)
+	}
+
+	ownerTxt := ""
+	if res, err := c.QueryTXT(ctx, cfg.DNS.OwnerTxt); err == nil && len(res.Strings) > 0 {
+		ownerTxt = res.Strings[0]
+	} else if err != nil && !dnscli.IsNXDomain(err) {
+		return fmt.Errorf("read lease TXT: %w", err)
+	}
+
+	leaseOwner, leaseRemaining, leaseGen := "", int64(0), uint64(0)
+	if ownerTxt != "" {
+		p := strings.Fields(ownerTxt)
+		if len(p) == 3 {
+			leaseOwner = p[0]
+			if gen, err := strconv.ParseUint(p[2], 10, 64); err == nil {
+				leaseGen = gen
+			}
+			if exp, err := strconv.ParseInt(p[1], 10, 64); err == nil {
+				leaseRemaining = exp - time.Now().Unix()
+				if leaseRemaining < 0 {
+					leaseRemaining = 0
+				}
+			}
+		}
+	}
+
+	isOwner := leaseIsOwner(leaseOwner, cfg.NodeIP, leaseRemaining)
+
+	// Peer health view: read _health like the agent does (same freshness window),
+	// but never fail status on it; surface a read error in the view instead.
+	healthView := map[string]any{"records": []healthStatusView{}}
+	if cfg.DNS.HealthTxt != "" {
+		res, hErr := c.QueryTXT(ctx, cfg.DNS.HealthTxt)
+		switch {
+		case hErr == nil:
+			healthView["records"] = buildHealthStatusViews(
+				agent.ParseHealthRecords(res.Strings, time.Now(), statusHealthFreshWindow(cfg)))
+		case dnscli.IsNXDomain(hErr):
+			// No health records published yet; keep the empty view.
+		default:
+			healthView["error"] = hErr.Error()
+		}
+	}
+
+	out := map[string]any{
+		"server":           cfg.DNS.Server,
+		"zone":             cfg.DNS.Zone,
+		"node":             cfg.NodeIP,
+		"site":             cfg.Site,
+		"lease_owner":      leaseOwner,
+		"lease_expires_s":  leaseRemaining,
+		"lease_generation": leaseGen,
+		"lease_raw":        ownerTxt,
+		"is_owner":         isOwner,
+		"backends":         backends,
+		"current_a":        aSet,
+		"shared_config":    sharedTxt,
+		"health":           healthView,
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+	fmt.Printf("node:    %s@%s (server=%s zone=%s)\n", cfg.NodeIP, cfg.Site, cfg.DNS.Server, cfg.DNS.Zone)
+	fmt.Printf("lease:   owner=%s  expires_in=%ds  gen=%d  is_owner=%v\n", leaseOwner, leaseRemaining, leaseGen, isOwner)
+	fmt.Printf("A set:   %v\n", aSet)
+	fmt.Printf("backends: %d (%v)\n", len(backends), backends)
+	printHealthStatus(healthView)
+	return nil
+}
+
+// leaseIsOwner reports whether the local node currently holds a live lease.
+// A stale/expired owner string (remaining<=0) must never count as ownership.
+func leaseIsOwner(owner, nodeIP string, remainingSeconds int64) bool {
+	return owner != "" && owner == nodeIP && remainingSeconds > 0
+}
+
+// statusHealthFreshWindow mirrors agent.healthFreshWindow without constructing
+// an Agent: one cycle timeout plus two probe intervals, floored at 4s.
+func statusHealthFreshWindow(cfg *config.Config) time.Duration {
+	fresh := cfg.CycleTimeout() + 2*cfg.Probe.Interval
+	if fresh < 4*time.Second {
+		fresh = 4 * time.Second
+	}
+	return fresh
+}
+
+// healthStatusView is the JSON/text representation of one parsed _health record.
+// Age is exposed in seconds (not time.Duration nanoseconds).
+type healthStatusView struct {
+	Node       string   `json:"node"`
+	AgeSeconds int64    `json:"age_seconds"`
+	Fresh      bool     `json:"fresh"`
+	Healthy    []string `json:"healthy"`
+	Down       []string `json:"down"`
+}
+
+func buildHealthStatusViews(records []agent.HealthRecord) []healthStatusView {
+	views := make([]healthStatusView, 0, len(records))
+	for _, r := range records {
+		views = append(views, healthStatusView{
+			Node:       r.Node,
+			AgeSeconds: int64(r.Age / time.Second),
+			Fresh:      r.Fresh,
+			Healthy:    r.Healthy,
+			Down:       r.Down,
+		})
+	}
+	return views
+}
+
+func printHealthStatus(view map[string]any) {
+	if msg, ok := view["error"].(string); ok && msg != "" {
+		fmt.Printf("health:  read error: %s\n", msg)
+		return
+	}
+	views, _ := view["records"].([]healthStatusView)
+	fmt.Printf("health:  %d record(s)\n", len(views))
+	for _, v := range views {
+		state := "stale"
+		if v.Fresh {
+			state = "fresh"
+		}
+		fmt.Printf("  - %-15s age=%4ds %-5s healthy=%v down=%v\n",
+			v.Node, v.AgeSeconds, state, v.Healthy, v.Down)
+	}
 }
 
 func cmdConfigShow(args []string) error {
@@ -307,6 +543,26 @@ func cmdSetConfig(args []string) error {
 	return nil
 }
 
+// loadConfigForInstall loads and validates the source config for `gslb
+// install`. A missing source file is the supported fresh-host case: the
+// commented default template is installed (see svc.newConfigData), so the
+// intentionally incomplete Default (empty site/node_ip) is returned without
+// Validate. Any other load failure (bad YAML, failed validation, permission)
+// is returned: silently substituting defaults would install a template while
+// the operator believes their existing config was used.
+func loadConfigForInstall(path string) (*config.Config, error) {
+	cfg, err := load(path)
+	if err == nil {
+		return cfg, nil
+	}
+	// errors.Is (not os.IsNotExist) so the %w wrapper added by LoadFile and
+	// Windows ERROR_PATH_NOT_FOUND for a missing parent dir are recognized.
+	if errors.Is(err, fs.ErrNotExist) {
+		return config.Default(), nil
+	}
+	return nil, fmt.Errorf("refusing to install with invalid config %s: %w (fix it, or move/remove the file for a fresh-host template install)", path, err)
+}
+
 func cmdInstall(args []string) error {
 	fs, path := newFlags("install")
 	user := fs.String("user", "", "service user")
@@ -318,10 +574,9 @@ func cmdInstall(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg, err := load(*path)
+	cfg, err := loadConfigForInstall(*path)
 	if err != nil {
-		// Fresh host: fall back to defaults so install still works.
-		cfg = config.Default()
+		return err
 	}
 	return svc.Install(cfg, svc.Options{
 		User:       *user,

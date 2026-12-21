@@ -73,7 +73,55 @@ type DNSConfig struct {
 	Algorithm   string `yaml:"algorithm"`    // override/supply TSIG algorithm, e.g. hmac-sha512
 	ConfigTxt   string `yaml:"config_txt"`   // _config.nms.ha.com.
 	OwnerTxt    string `yaml:"owner_txt"`    // _owner.nms.ha.com.
-	RecordTTL   uint32 `yaml:"record_ttl"`   // A-record TTL in seconds
+	// HealthTxt is the per-node health summary used as a second observation
+	// point: _health.nms.ha.com. Defaults to _health.<zone>.
+	HealthTxt string `yaml:"health_txt"`
+	RecordTTL uint32 `yaml:"record_ttl"` // A-record TTL in seconds
+	// Timeout bounds one DNS exchange attempt budget (UDP retries + TCP
+	// fallback) against a single server. 0 means DefaultDNSTimeout (2s).
+	Timeout time.Duration `yaml:"timeout"`
+	// FallbackServers are additional authoritative servers (host:port) tried
+	// in order when the primary (or an earlier fallback) fails with a network
+	// error/timeout. A received DNS response (any RCODE, including SERVFAIL)
+	// or a TSIG verification failure does NOT fail over, so a rejected UPDATE
+	// is never re-sent to another server ambiguously.
+	FallbackServers []string `yaml:"fallback_servers"`
+	// HealthGCRetention is the maximum age (in either time direction) for a
+	// peer _health RR before the leader may delete it during a cycle. 0
+	// disables automatic leader GC. The gslb health-purge command uses its own
+	// --max-age and does not read this value.
+	HealthGCRetention time.Duration `yaml:"health_gc_retention"`
+}
+
+// DefaultDNSTimeout is used when dns.timeout is unset or zero.
+const DefaultDNSTimeout = 2 * time.Second
+
+// TimeoutOrDefault returns the configured per-server DNS exchange budget.
+func (d DNSConfig) TimeoutOrDefault() time.Duration {
+	if d.Timeout > 0 {
+		return d.Timeout
+	}
+	return DefaultDNSTimeout
+}
+
+// ServerList returns primary server followed by configured fallbacks, with
+// empty and duplicate entries removed while preserving order.
+func (d DNSConfig) ServerList() []string {
+	out := make([]string, 0, 1+len(d.FallbackServers))
+	seen := make(map[string]bool, 1+len(d.FallbackServers))
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	add(d.Server)
+	for _, s := range d.FallbackServers {
+		add(s)
+	}
+	return out
 }
 
 // LeaseConfig controls the TXT lease used for single-writer selection.
@@ -119,10 +167,12 @@ func Default() *Config {
 			UnitName:   DefaultUnitName,
 		},
 		DNS: DNSConfig{
-			Server:    "10.0.0.72:53",
-			Zone:      "nms.ha.com.",
-			KeyFile:   "/etc/gslb/ha-dns-key.key",
-			RecordTTL: 30,
+			Server:            "10.0.0.72:53",
+			Zone:              "nms.ha.com.",
+			KeyFile:           "/etc/gslb/ha-dns-key.key",
+			RecordTTL:         30,
+			Timeout:           DefaultDNSTimeout,
+			HealthGCRetention: time.Hour,
 		},
 		Lease: LeaseConfig{
 			TTL:           30 * time.Second,
@@ -181,6 +231,10 @@ func (c *Config) derive() {
 		c.DNS.OwnerTxt = "_owner." + c.DNS.Zone
 	}
 	c.DNS.OwnerTxt = ensureFQDN(c.DNS.OwnerTxt)
+	if c.DNS.HealthTxt == "" && c.DNS.Zone != "" {
+		c.DNS.HealthTxt = "_health." + c.DNS.Zone
+	}
+	c.DNS.HealthTxt = ensureFQDN(c.DNS.HealthTxt)
 	c.DNS.KeyName = ensureFQDN(c.DNS.KeyName)
 }
 
@@ -214,6 +268,7 @@ func Parse(b []byte) (*Config, error) {
 			ServiceName *string `yaml:"service_name"`
 			ConfigTxt   *string `yaml:"config_txt"`
 			OwnerTxt    *string `yaml:"owner_txt"`
+			HealthTxt   *string `yaml:"health_txt"`
 			Key         *string `yaml:"key"`
 			KeyFile     *string `yaml:"key_file"`
 		} `yaml:"dns"`
@@ -228,6 +283,9 @@ func Parse(b []byte) (*Config, error) {
 			}
 			if raw.DNS.OwnerTxt == nil {
 				cfg.DNS.OwnerTxt = ""
+			}
+			if raw.DNS.HealthTxt == nil {
+				cfg.DNS.HealthTxt = ""
 			}
 		}
 		// Default() carries a key_file for the standard deployment; an inline
@@ -288,7 +346,15 @@ func (c *Config) ValidateSharedInterval(d time.Duration) error {
 	if d <= 0 {
 		return fmt.Errorf("shared interval must be > 0")
 	}
-	if max := c.MaxSharedInterval(); max > 0 && d > max {
+	max := c.MaxSharedInterval()
+	if max <= 0 {
+		// Fail closed: with an unsafe local lease/watchdog combination there
+		// is no provably safe cluster interval, so do not silently skip the
+		// bound and publish a value that can outlive the lease.
+		return fmt.Errorf("cannot validate shared interval %s: lease safety bound is <= 0 (lease.ttl=%s must exceed one worst-case cycle budget %s = watchdog.seconds-2s); fix lease.ttl/watchdog.seconds in the local config first",
+			d, c.Lease.TTL, c.CycleTimeout())
+	}
+	if d > max {
 		return fmt.Errorf("shared interval %s exceeds lease safety bound %s ((lease.ttl - cycle timeout)/2); lower --interval or raise lease.ttl/watchdog.seconds in the local config", d, max)
 	}
 	return nil
@@ -316,6 +382,18 @@ func (c *Config) Validate() error {
 	} else if host, _, err := net.SplitHostPort(c.DNS.Server); err != nil || host == "" {
 		add("dns.server must be host:port, got %q", c.DNS.Server)
 	}
+	for i, srv := range c.DNS.FallbackServers {
+		host, _, err := net.SplitHostPort(strings.TrimSpace(srv))
+		if err != nil || host == "" {
+			add("dns.fallback_servers[%d] must be host:port, got %q", i, srv)
+		}
+	}
+	if c.DNS.Timeout < 0 {
+		add("dns.timeout must be >= 0 (0 means default %s), got %s", DefaultDNSTimeout, c.DNS.Timeout)
+	}
+	if c.DNS.HealthGCRetention < 0 {
+		add("dns.health_gc_retention must be >= 0 (0 disables leader GC), got %s", c.DNS.HealthGCRetention)
+	}
 	for name, v := range map[string]string{
 		"dns.zone":         c.DNS.Zone,
 		"dns.service_name": c.DNS.ServiceName,
@@ -338,6 +416,7 @@ func (c *Config) Validate() error {
 		"dns.key_name":     c.DNS.KeyName,
 		"dns.config_txt":   c.DNS.ConfigTxt,
 		"dns.owner_txt":    c.DNS.OwnerTxt,
+		"dns.health_txt":   c.DNS.HealthTxt,
 	} {
 		if v != "" && !strings.HasSuffix(v, ".") {
 			add("%s must be an absolute FQDN with trailing dot: %q", name, v)

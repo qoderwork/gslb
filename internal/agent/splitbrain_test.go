@@ -8,13 +8,14 @@ import (
 	"time"
 
 	"gslb/internal/dnscli"
+	"gslb/internal/dnscli/dnsctest"
 )
 
 // TestStaleLeaderCannotOverwrite verifies the second lock from plan §5.4:
 // a leader that lost its lease must not be able to overwrite the A record
 // written by its successor.
 func TestStaleLeaderCannotOverwrite(t *testing.T) {
-	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)

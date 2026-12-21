@@ -35,11 +35,23 @@ type Result struct {
 	Down        []string
 	LinkFailure []string // sites suspected of link outage (kept published)
 	SiteSummary map[string]siteState
+	// DownErrors maps a down IP to the failure reason seen in this round
+	// (e.g. "connection refused", "context deadline exceeded", "HTTP 502").
+	// Lets all_down logs show why each backend failed.
+	DownErrors map[string]string
 }
 
 type siteState struct {
 	Total   int
 	Healthy int
+}
+
+// SiteDown marks a site whose candidates were all unhealthy before the
+// link-failure guard, so callers can tell a real site outage from one that
+// was masked by the guard (e.g. single-site deployments).
+func (c *Checker) SiteDown(res Result, site string) bool {
+	st, ok := res.SiteSummary[site]
+	return ok && st.Total > 0 && st.Healthy == 0
 }
 
 // Checker holds per-endpoint consecutive-failure/success counters.
@@ -213,6 +225,12 @@ func (c *Checker) Check(ctx context.Context, eps []updater.Candidate, port int, 
 			continue
 		}
 		res.Down = append(res.Down, ip)
+		if errMsg := r.err; errMsg != nil {
+			if res.DownErrors == nil {
+				res.DownErrors = make(map[string]string)
+			}
+			res.DownErrors[ip] = errMsg.Error()
+		}
 	}
 	return res
 }

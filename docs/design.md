@@ -411,6 +411,8 @@ systemctl status gslb
 journalctl -u gslb -f
 sudo /usr/local/bin/gslb check      # 自检：DNS 可达、key 可读、配置 TXT 格式
 sudo /usr/local/bin/gslb config-show  # 读当前 TXT 配置和 A 记录
+sudo /usr/local/bin/gslb once --json  # 单周期结构化结果：leader/action/changed/target/skip_reason/events
+sudo /usr/local/bin/gslb health-purge [--all] [--max-age 1h]  # 清理超期/全部 _health 残留 RR
 ```
 
 日志默认写文件 `/var/log/gslb/gslb.log`（lumberjack 轮转 30MB×10/30 天/gzip）；unit 的 `StandardOutput=journal` 仍保留，但程序默认 `log.console: false`，journal 里只有 systemd 自身消息。需要同时输出 stderr 时设 `log.console: true`。
@@ -427,7 +429,8 @@ sudo /usr/local/bin/gslb config-show  # 读当前 TXT 配置和 A 记录
 | `ip_hash` / `least_conn` | DNS 层做不到，明确由应用侧 nginx 承担 |
 | **跨站点链路故障误判** | 同站点候选全 down 时保留其 IP 并告警，不按服务全挂摘除（见 5.2） |
 | **跨站点就近性** | 多 A + RR 会把 A 站客户端导到 B 站；是否分站点解析见第九节 |
-| **跨站点写 DNS** | 三台 agent 分布两站点，均需能访问 `10.0.0.72:53`；DNS server 所在站点单故障时另一站点能否接管需确认 |
+| **跨站点写 DNS** | 三台 agent 分布两站点，均需能访问 `10.0.0.72:53`；DNS server 所在站点单故障时另一站点能否接管需确认。已支持 `dns.fallback_servers` 配置有序备用 `host:port`：仅当主/前序服务器发生网络错误或超时时才 failover；收到任意 RCODE 应答（含 SERVFAIL）或 TSIG 校验失败不切换，避免已应答/被拒 UPDATE 被重复发往另一台；`dns.timeout`（默认 2s）统一 daemon 与 CLI 的单服务器预算 |
+| **leader 本机探测面全盲** | leader 到各 backend:1443 的路由/防火墙/TLS 全断但到 DNS 正常时，会按设计在 `fail×interval` 后摘除整组 A。已设第二观测点 `_health.<zone>`：各节点每轮发布一条 `node=<ip> <unixMs> healthy=... down=...`（每节点仅一条，同 UPDATE 内按 RDATA 删旧加新，首轮清理历史残留）；leader 本机见 0 健康后端时，若其他节点的新鲜 `_health` 记录仍报告健康 IP，则判为探测盲区并保留 A（`event=probe_blind`）；读 `_health` 得到非 NXDOMAIN 错误时也 fail-safe 保留 A（`event=health_read_error`）。退役节点的残留 `_health` RR 由 leader 按 `dns.health_gc_retention`（对称时间窗，默认 1h，0 关闭）节流清理（`event=health_gc`，至少 10 分钟一次，只删可解析的 peer 超龄记录，不碰本节点 RR），也可用 `gslb health-purge [--all] [--max-age 1h]` 手动精确删除（ClassNONE 按完整 RDATA 删单条，兄弟 RR 不受影响）。残余风险：所有节点的 1443 探测面同时全盲、或 `_health` 整体不可读而 A 本应为空时，摘除会被推迟；部署仍建议对 1443 端点做独立外部监控 |
 
 ## 九、待确认项
 

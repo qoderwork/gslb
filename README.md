@@ -30,13 +30,23 @@ comparison with Raft/etcd (including why no cluster is needed here).
    On a fresh zone the first run bootstraps `_config.<zone>` itself (local probe/TTL
    settings + this node's `backends=<ip>@<site>` entry); other nodes add their own
    entries and the config is merged. Only `dns.server`, `dns.zone`, `dns.key_file`,
-   `site`, `node_ip` are mandatory — `service_name`, `config_txt`, `owner_txt` and
-   `key_name` derive from the zone / key file.
+   `site`, `node_ip` are mandatory — `service_name`, `config_txt`, `owner_txt`,
+   `health_txt` and `key_name` derive from the zone / key file. Each round also
+   publishes this node's health view as exactly one TXT RR at `_health.<zone>`
+   (`node=<ip> <unixMs> healthy=<ip,...> down=<ip,...>`): the previous RR is deleted
+   by exact RDATA and the new one added in the same UPDATE, and the first round after
+   start reconciles leftovers from earlier runs, so the RRset never grows per cycle
+   and peer records are never touched.
 3. Try to acquire/renew a DNS TXT lease `_owner.nms.ha.com` using an RFC 2136
    prerequisite CAS. Only the lease holder proceeds.
 4. Reconcile `nms.ha.com` A RRset to the healthy IPs: `delete + add` in
    one UPDATE, itself guarded by a prerequisite on the lease text. Idempotent:
-   no write when the set is unchanged. Read-back verifies the result.
+   no write when the set is unchanged. Read-back verifies the result. When the local
+   probe sees zero healthy backends, `_health.<zone>` is read before deleting A: if a
+   fresh peer record still reports healthy IPs the local probe path is judged blind
+   (`event=probe_blind`) and the A set is kept; a failed `_health` read (NXDOMAIN means
+   empty; other RCODEs are errors) also keeps the A set fail-safe
+   (`event=health_read_error`).
 
 ## Build
 
@@ -92,6 +102,21 @@ Case and a trailing dot are ignored (`hmac-sha512` == `hmac-sha512.`). Run
 rollout. Inline keys are stored in clear text in the config file, so prefer a
 key file in production.
 
+## DNS timeout and server failover
+
+`dns.timeout` (default `2s`) bounds one server's UDP-retry + TCP-fallback
+budget; the daemon and every CLI command share this single setting.
+`dns.fallback_servers` is an optional ordered list of additional
+`host:port` servers:
+
+- Failover happens only after a transport-level failure (timeout or network
+  error) against the primary or an earlier fallback.
+- A received DNS answer with any RCODE (including `SERVFAIL`/`REFUSED`) or a
+  TSIG verification failure is returned immediately and is **not** re-sent to
+  another server, so an answered/rejected UPDATE is never applied twice
+  ambiguously.
+- With `fallback_servers` empty/unset, behavior is unchanged (single server).
+
 ## Install on each VM
 
 ```bash
@@ -114,17 +139,44 @@ B: `192.168.21.88`, `192.168.21.99`).
 gslb validate-config --config /etc/gslb/gslb.yaml
 gslb check                        # DNS/key/shared-config health
 gslb config-show                  # current shared config + A set
+gslb status [--json]              # on-call view: owner / lease left / A set / backends / _health
 gslb set-config --backends '192.168.1.88@A,192.168.21.88@B,192.168.21.99@B' \
                   --ttl 30 --interval 2 --fail 3 --ok 2 --probe https:/nginxHealth:1443
 # Writes managed=1: backends become operator-owned. Running nodes will not
 # re-add themselves, so removing a node is just a list edit (no service stop).
-gslb once --json                  # one decision cycle (debugging)
+gslb once --json                  # one decision cycle; emits structured JSON result
+gslb health-purge [--all] [--max-age 1h]
+                                  # purge stale (default older than 1h) or all _health RRs
 gslb uninstall [--purge]
 ```
+
+`gslb once --json` emits one structured result for the round: `leader`,
+`action` (`applied` / `unchanged` / `kept` / `skipped` / `failed`), `changed`,
+`target`, `reason`, `skip_reason` (e.g. `probe_blind`, `health_read_error`,
+or the lease state reason), an `events` array of the round's `event=` records
+(`time`/`level`/`event`/attributes), and `error` when the cycle failed (the
+process still exits non-zero).
+
+The leader also garbage-collects peer `_health` RRs outside the symmetric
+`dns.health_gc_retention` window (default `1h`; `0` disables) at most once
+per 10 minutes, logging `event=health_gc`. Retired nodes can be removed
+immediately with `gslb health-purge`; malformed/unparseable lines are never
+deleted by either path.
 
 Logs go to `/var/log/gslb/gslb.log` with size-based rotation (30 MB x 10
 backups, 30 days, gzip). Set `log.console: true` to also mirror records to
 stderr/journald.
+
+Alertable events carry an `event=` field for filtering/forwarding:
+`leader_acquired`, `leader_lost`, `a_set_changed`, `all_down`, `all_down_delete`,
+`probe_blind`, `health_read_error`, `health_gc`,
+`link_failure`, `link_failure_cleared`, `cycle_failing` (once at 3 consecutive
+failures), `cycle_recovered`, `readback_mismatch`, `a_apply_failed`. `leader_lost`, `all_down`,
+`all_down_delete`, `probe_blind`, `health_read_error`, `link_failure` and
+`cycle_failing` are WARN level. `readback_mismatch` means the UPDATE was
+acknowledged but the post-write A read-back set still differs; `a_apply_failed`
+covers other apply errors (read/UPDATE/query transport or TSIG failures). Both
+are ERROR level.
 
 The local YAML is **not hot-reloaded**: it is read once at startup. Each cycle
 only stats the file and logs a one-time
@@ -164,7 +216,9 @@ shared TXT (`gslb set-config`) and take effect on the next cycle.
 - **All-backends-down**: the A RRset is deleted so clients fail fast (no stale IPs); it is re-created once backends recover.
 - **TSIG**: every request is signed and responses must be signed too; unsigned
   responses are rejected instead of silently accepted.
-- **Transport**: classic DNS over UDP. Each query/UPDATE makes up to 3 attempts
-  inside its timeout budget (same idea as `nsupdate`'s default UDP retry), so
-  one lost datagram does not fail a cycle. Server RCODEs and TSIG failures are
-  returned immediately, never retried.
+- **Transport**: classic DNS over UDP with EDNS0 (`UDPSize=1232`) so answers are
+  not cut at 512 bytes; a response with `TC` set is retried once over TCP
+  (rebuilt and re-signed). Each query/UPDATE makes up to 3 attempts inside its
+  timeout budget (same idea as `nsupdate`'s default UDP retry), so one lost
+  datagram does not fail a cycle. Server RCODEs and TSIG failures are returned
+  immediately, never retried.

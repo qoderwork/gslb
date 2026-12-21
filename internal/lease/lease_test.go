@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gslb/internal/dnscli"
+	"gslb/internal/dnscli/dnsctest"
 )
 
 func TestParseAndFormat(t *testing.T) {
@@ -66,7 +67,7 @@ func TestManagerHeldEmptyInitially(t *testing.T) {
 }
 
 func TestRenewIsThrottledByRenewInterval(t *testing.T) {
-	srv := dnscli.StartTestServer(t, "ha-dns-key.", "dGVzdC1zZWNyZXQ=")
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", "dGVzdC1zZWNyZXQ=")
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", "dGVzdC1zZWNyZXQ=", 2*time.Second)
 	if err != nil {
 		t.Fatal(err)

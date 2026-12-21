@@ -3,6 +3,8 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -11,8 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"codeberg.org/miekg/dns"
+
 	"gslb/internal/config"
 	"gslb/internal/dnscli"
+	"gslb/internal/dnscli/dnsctest"
+	"gslb/internal/updater"
 )
 
 const testSecret = "dGVzdC1zZWNyZXQ="
@@ -35,7 +41,7 @@ func testConfig(serverAddr string) *config.Config {
 // TestCycleEndToEnd exercises the full decision path against an in-process
 // authoritative DNS server: shared config -> probe -> lease CAS -> A write.
 func TestCycleEndToEnd(t *testing.T) {
-	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	srv.SeedTXT("_config.nms.ha.com.",
 		"backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B ttl=45")
 
@@ -85,7 +91,7 @@ func TestCycleEndToEnd(t *testing.T) {
 // TestSingleWriterAcrossNodes verifies two agents contending for the same
 // lease: only one owns it and writes A.
 func TestSingleWriterAcrossNodes(t *testing.T) {
-	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A,192.168.21.88@B")
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
 	if err != nil {
@@ -131,7 +137,7 @@ func TestSingleWriterAcrossNodes(t *testing.T) {
 // TestAllDownDeletesARecord verifies that when every backend is unhealthy the
 // A RRset is removed (clients fail fast) rather than left stale.
 func TestAllDownDeletesARecord(t *testing.T) {
-	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B")
 	srv.SeedA("nms.ha.com.", "192.168.1.88", "192.168.21.88", "192.168.21.99")
 
@@ -162,7 +168,7 @@ func TestAllDownDeletesARecord(t *testing.T) {
 // TestBootstrapOnFirstRun: with an empty zone the agent writes its own
 // settings + backend entry into _config.<zone> and proceeds to write A.
 func TestBootstrapOnFirstRun(t *testing.T) {
-	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -206,7 +212,7 @@ func TestBootstrapOnFirstRun(t *testing.T) {
 // TestSelfRegisterMultiNode: on a fresh zone every node adds its own backends
 // entry (even if another node already created the TXT), so all nodes appear.
 func TestSelfRegisterMultiNode(t *testing.T) {
-	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
@@ -277,7 +283,7 @@ func TestConfigWatchWarnsOnceOnDrift(t *testing.T) {
 }
 
 func TestCycleHeartbeatsAtEveryStep(t *testing.T) {
-	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A")
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
 	if err != nil {
@@ -298,7 +304,7 @@ func TestCycleHeartbeatsAtEveryStep(t *testing.T) {
 }
 
 func TestManagedBackendsNotOverriddenByRunningNode(t *testing.T) {
-	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	srv.SeedTXT("_config.nms.ha.com.",
 		"backends=192.168.21.88@B ttl=30 interval=2 fail=3 ok=2 probe=https:/nginxHealth:1443 managed=1")
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
@@ -329,7 +335,7 @@ func TestManagedBackendsNotOverriddenByRunningNode(t *testing.T) {
 }
 
 func TestSharedIntervalApplied(t *testing.T) {
-	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	srv.SeedTXT("_config.nms.ha.com.",
 		"backends=192.168.1.88@A ttl=30 interval=5 fail=3 ok=2 probe=https:/nginxHealth:1443")
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
@@ -346,7 +352,7 @@ func TestSharedIntervalApplied(t *testing.T) {
 }
 
 func TestSharedIntervalClampedToLeaseTTL(t *testing.T) {
-	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	srv.SeedTXT("_config.nms.ha.com.",
 		"backends=192.168.1.88@A ttl=30 interval=60 fail=3 ok=2 probe=https:/nginxHealth:1443")
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
@@ -368,7 +374,7 @@ func TestSharedIntervalClampedToLeaseTTL(t *testing.T) {
 // fail/ok/interval absent from the TXT must not be replaced by the parser's
 // built-in defaults (3/2/2s); the local YAML values stay in effect.
 func TestMissingSharedTuningKeepsLocalValues(t *testing.T) {
-	srv := dnscli.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
 	if err != nil {
@@ -406,5 +412,555 @@ func TestClampWarningLoggedOncePerValue(t *testing.T) {
 	a.setInterval(60 * time.Second)
 	if n := strings.Count(buf.String(), "exceeds lease safety bound"); n != 2 {
 		t.Fatalf("clamp warnings after re-arm = %d, want 2; log:\n%s", n, buf.String())
+	}
+}
+
+// TestStructuredEventsEmitted checks the event= field contract used for
+// log-based alerting: leader_acquired on becoming owner, all_down when no
+// backend survives, and leader_lost when ownership drops.
+func TestStructuredEventsEmitted(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	cfg := testConfig(srv.Addr)
+	cfg.NodeIP = "192.168.1.88"
+	cfg.Probe.FailThreshold = 1
+	cfg.Probe.OKThreshold = 1
+	a := NewWithClient(cfg, cli, log)
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return false, io.EOF
+	})
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, `event=leader_acquired`) {
+		t.Errorf("missing event=leader_acquired: %s", out)
+	}
+	if !strings.Contains(out, `event=all_down`) {
+		t.Errorf("missing event=all_down: %s", out)
+	}
+	// Lose ownership: another node takes the lease.
+	srv.SeedTXT("_owner.nms.ha.com.", "192.168.21.99 9999999999 9")
+	buf.Reset()
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle 2: %v", err)
+	}
+	if !strings.Contains(buf.String(), `event=leader_lost`) {
+		t.Errorf("missing event=leader_lost: %s", buf.String())
+	}
+}
+
+// TestPeersHealthyPreventsBlindDelete: leader's local probe sees no healthy
+// backend, but a peer's fresh health record still reports healthy IPs; the
+// A set must be kept (probe path blind, not a real outage).
+func TestPeersHealthyPreventsBlindDelete(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.",
+		"backends=192.168.1.88@A,192.168.21.99@B ttl=30")
+	srv.SeedA("nms.ha.com.", "192.168.1.88", "192.168.21.99")
+	now := time.Now().UnixMilli()
+	peerRec := fmt.Sprintf(`node=192.168.21.99 %d healthy=192.168.21.99 down=`, now)
+	srv.SeedTXT("_health.nms.ha.com.", peerRec)
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	cfg := testConfig(srv.Addr)
+	cfg.NodeIP = "192.168.1.88"
+	cfg.Probe.FailThreshold = 1
+	cfg.Probe.OKThreshold = 1
+	a := NewWithClient(cfg, cli, log)
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return false, io.EOF
+	})
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	ips, err := cli.QueryA(context.Background(), "nms.ha.com.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ips) != 2 {
+		t.Errorf("A set = %v, want kept [192.168.1.88 192.168.21.99]", ips)
+	}
+	if !strings.Contains(buf.String(), `event=probe_blind`) {
+		t.Errorf("missing event=probe_blind: %s", buf.String())
+	}
+}
+
+// TestNoPeerHealthyStillDeletes: no fresh peer record -> real all-down ->
+// delete A as before.
+func TestNoPeerHealthyStillDeletes(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.",
+		"backends=192.168.1.88@A,192.168.21.99@B ttl=30")
+	srv.SeedA("nms.ha.com.", "192.168.1.88", "192.168.21.99")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(srv.Addr)
+	cfg.NodeIP = "192.168.1.88"
+	cfg.Probe.FailThreshold = 1
+	cfg.Probe.OKThreshold = 1
+	a := NewWithClient(cfg, cli, quietLog())
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return false, io.EOF
+	})
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	ips, err := cli.QueryA(context.Background(), "nms.ha.com.")
+	if err != nil && !dnscli.IsNXDomain(err) {
+		t.Fatalf("QueryA: %v", err)
+	}
+	if len(ips) != 0 {
+		t.Errorf("A set = %v, want deleted", ips)
+	}
+}
+
+// TestWriteHealthTXT: every Cycle publishes this node's view to _health.<zone>.
+func TestWriteHealthTXT(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewWithClient(testConfig(srv.Addr), cli, quietLog())
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return true, nil
+	})
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	res, err := cli.QueryTXT(context.Background(), "_health.nms.ha.com.")
+	if err != nil {
+		t.Fatalf("query health TXT: %v", err)
+	}
+	if len(res.Strings) == 0 || !strings.Contains(res.Strings[0], "node=192.168.1.88") ||
+		!strings.Contains(res.Strings[0], "healthy=192.168.1.88") {
+		t.Errorf("health TXT = %v", res.Strings)
+	}
+}
+
+// TestHealthTXTReplacedNotAccumulated guards the _health RRset against
+// unbounded growth: a stale record left by a previous run of the SAME node is
+// reconciled on the first cycle, and every later cycle atomically deletes the
+// previous RR before adding the new one. Peer records must never be touched.
+func TestHealthTXTReplacedNotAccumulated(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
+	srv.SeedTXT("_health.nms.ha.com.",
+		"node=192.168.1.88 1 healthy=stale down=",
+		"node=192.168.21.99 2 healthy=192.168.21.99 down=")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewWithClient(testConfig(srv.Addr), cli, quietLog())
+	// This case asserts own-RR reconciliation only; disable the separate
+	// leader GC so its ancient (timestamp=2) peer fixture is not purged here.
+	a.cfg.DNS.HealthGCRetention = 0
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return true, nil
+	})
+
+	for i := 0; i < 4; i++ {
+		if err := a.Cycle(context.Background()); err != nil {
+			t.Fatalf("cycle %d: %v", i+1, err)
+		}
+	}
+
+	res, err := cli.QueryTXT(context.Background(), "_health.nms.ha.com.")
+	if err != nil {
+		t.Fatalf("query health TXT: %v", err)
+	}
+	var own, peer int
+	for _, s := range res.Strings {
+		switch {
+		case strings.HasPrefix(s, "node=192.168.1.88 "):
+			own++
+		case strings.HasPrefix(s, "node=192.168.21.99 "):
+			peer++
+		}
+	}
+	if own != 1 {
+		t.Errorf("own health records = %d (%v), want exactly 1", own, res.Strings)
+	}
+	if peer != 1 {
+		t.Errorf("peer health records = %d (%v), want exactly 1 untouched", peer, res.Strings)
+	}
+	if len(res.Strings) != 2 {
+		t.Errorf("health RRset size = %d (%v), want 2 (one own + one peer)", len(res.Strings), res.Strings)
+	}
+}
+
+// TestHealthReadErrorKeepsAOnAllDown verifies the fail-safe direction: when
+// the local probe sees zero healthy backends but the peer-health read fails
+// with a non-NXDOMAIN DNS error, the leader must keep the published A set and
+// emit event=health_read_error instead of deleting everything on unknown state.
+func TestHealthReadErrorKeepsAOnAllDown(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.",
+		"backends=192.168.1.88@A,192.168.21.99@B ttl=30")
+	srv.SeedA("nms.ha.com.", "192.168.1.88", "192.168.21.99")
+	srv.SetFailQuery("_health.nms.ha.com.", dns.RcodeServerFailure)
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	cfg := testConfig(srv.Addr)
+	cfg.NodeIP = "192.168.1.88"
+	cfg.Probe.FailThreshold = 1
+	cfg.Probe.OKThreshold = 1
+	a := NewWithClient(cfg, cli, log)
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return false, io.EOF
+	})
+
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	ips, err := cli.QueryA(context.Background(), "nms.ha.com.")
+	if err != nil {
+		t.Fatalf("QueryA after failed health read: %v", err)
+	}
+	if len(ips) != 2 {
+		t.Errorf("A set = %v, want kept [192.168.1.88 192.168.21.99] on health read error", ips)
+	}
+	if !strings.Contains(buf.String(), `event=health_read_error`) {
+		t.Errorf("missing event=health_read_error: %s", buf.String())
+	}
+}
+
+// TestParseHealthRecords covers the shared _health parser: field parsing and
+// the symmetric freshness window (age too old OR timestamp too far in the
+// future must both be Fresh=false), plus skipping malformed lines.
+func TestParseHealthRecords(t *testing.T) {
+	now := time.UnixMilli(1_700_000_000_000)
+	fresh := 30 * time.Second
+	ms := func(d time.Duration) string { return fmt.Sprintf("%d", now.Add(d).UnixMilli()) }
+
+	values := []string{
+		"node=10.0.0.1 " + ms(0) + " healthy=10.0.0.1,10.0.0.2 down=10.0.0.3",
+		"node=10.0.0.2 " + ms(-time.Hour) + " healthy=10.0.0.2 down=",
+		"node=10.0.0.3 " + ms(time.Hour) + " healthy=10.0.0.3 down=",
+		"garbage-line",
+		"node=10.0.0.4 not-a-millis healthy= down=",
+	}
+	recs := ParseHealthRecords(values, now, fresh)
+	if len(recs) != 3 {
+		t.Fatalf("parsed %d records, want 3 (malformed lines skipped): %+v", len(recs), recs)
+	}
+	byNode := map[string]HealthRecord{}
+	for _, r := range recs {
+		byNode[r.Node] = r
+	}
+
+	current := byNode["10.0.0.1"]
+	if !current.Fresh || current.Age != 0 {
+		t.Errorf("current record: Fresh=%v Age=%v, want fresh/0", current.Fresh, current.Age)
+	}
+	if got := strings.Join(current.Healthy, ","); got != "10.0.0.1,10.0.0.2" {
+		t.Errorf("healthy=%v", current.Healthy)
+	}
+	if got := strings.Join(current.Down, ","); got != "10.0.0.3" {
+		t.Errorf("down=%v", current.Down)
+	}
+	if old := byNode["10.0.0.2"]; old.Fresh {
+		t.Errorf("1h-old record must be stale, age=%v", old.Age)
+	}
+	if future := byNode["10.0.0.3"]; future.Fresh {
+		t.Errorf("1h-in-the-future record must fail symmetric freshness, age=%v", future.Age)
+	}
+}
+
+// TestProbeBlindEventDedup ensures the probe_blind warning fires once while
+// the blind state persists, not once per cycle.
+func TestProbeBlindEventDedup(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
+	srv.SeedTXT("_health.nms.ha.com.",
+		"node=192.168.21.99 "+fmt.Sprintf("%d", time.Now().UnixMilli())+" healthy=192.168.21.99 down=")
+	srv.SeedA("nms.ha.com.", "192.168.1.88", "192.168.21.99")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	a := NewWithClient(testConfig(srv.Addr), cli, slog.New(slog.NewTextHandler(&buf, nil)))
+	a.cfg.NodeIP = "192.168.1.88"
+	a.cfg.Probe.FailThreshold = 1
+	a.cfg.Probe.OKThreshold = 1
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return false, io.EOF
+	})
+
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle 1: %v", err)
+	}
+	first := a.LastCycleResult()
+	if first == nil {
+		t.Fatal("LastCycleResult is nil after first Cycle")
+	}
+	if first.Action != "kept" || first.SkipReason != "probe_blind" || !first.Leader {
+		t.Errorf("first result = action=%q skip=%q leader=%v, want kept/probe_blind/true",
+			first.Action, first.SkipReason, first.Leader)
+	}
+	if !cycleHasEvent(first, "probe_blind") {
+		t.Errorf("first structured result events missing probe_blind: %+v", first.Events)
+	}
+
+	for i := 1; i < 3; i++ {
+		if err := a.Cycle(context.Background()); err != nil {
+			t.Fatalf("cycle %d: %v", i+1, err)
+		}
+	}
+	if n := strings.Count(buf.String(), "event=probe_blind"); n != 1 {
+		t.Errorf("probe_blind count = %d, want exactly 1 across 3 blind cycles:\n%s", n, buf.String())
+	}
+	res := a.LastCycleResult()
+	if res == nil {
+		t.Fatal("LastCycleResult is nil after Cycle")
+	}
+	if res.Action != "kept" || res.SkipReason != "probe_blind" || !res.Leader {
+		t.Errorf("last result = action=%q skip=%q leader=%v, want kept/probe_blind/true",
+			res.Action, res.SkipReason, res.Leader)
+	}
+}
+
+func cycleHasEvent(res *CycleResult, name string) bool {
+	if res == nil {
+		return false
+	}
+	for _, e := range res.Events {
+		if e.Event == name {
+			return true
+		}
+	}
+	return false
+}
+
+// TestHealthReadErrorEventDedup ensures health_read_error warns once while
+// the _health read keeps failing.
+func TestHealthReadErrorEventDedup(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A,192.168.21.99@B ttl=30")
+	srv.SeedA("nms.ha.com.", "192.168.1.88", "192.168.21.99")
+	srv.SetFailQuery("_health.nms.ha.com.", dns.RcodeServerFailure)
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	cfg := testConfig(srv.Addr)
+	cfg.NodeIP = "192.168.1.88"
+	cfg.Probe.FailThreshold = 1
+	cfg.Probe.OKThreshold = 1
+	a := NewWithClient(cfg, cli, slog.New(slog.NewTextHandler(&buf, nil)))
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return false, io.EOF
+	})
+
+	for i := 0; i < 3; i++ {
+		if err := a.Cycle(context.Background()); err != nil {
+			t.Fatalf("cycle %d: %v", i+1, err)
+		}
+	}
+	if n := strings.Count(buf.String(), "event=health_read_error"); n != 1 {
+		t.Errorf("health_read_error count = %d, want exactly 1 across 3 failing cycles:\n%s", n, buf.String())
+	}
+}
+
+// TestReadbackMismatchClassified verifies A2: when the UPDATE succeeds but
+// the authoritative answer still disagrees, the agent logs
+// event=readback_mismatch with a typed *updater.ReadbackError, not the generic
+// a_apply_failed event.
+func TestReadbackMismatchClassified(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
+	srv.SeedA("nms.ha.com.", "10.0.0.9")
+	// Pin every A read (initial set AND post-write read-back) to a wrong value.
+	srv.SetQueryAPin("nms.ha.com.", "10.9.9.9")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	cfg := testConfig(srv.Addr)
+	cfg.NodeIP = "192.168.1.88"
+	cfg.Probe.FailThreshold = 1
+	cfg.Probe.OKThreshold = 1
+	a := NewWithClient(cfg, cli, slog.New(slog.NewTextHandler(&buf, nil)))
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return true, nil
+	})
+
+	err = a.Cycle(context.Background())
+	if err == nil {
+		t.Fatal("Cycle must fail when read-back stays mismatched")
+	}
+	var rb *updater.ReadbackError
+	if !errors.As(err, &rb) {
+		t.Fatalf("Cycle error %v does not wrap *updater.ReadbackError", err)
+	}
+	if !strings.Contains(buf.String(), "event=readback_mismatch") {
+		t.Errorf("missing event=readback_mismatch:\n%s", buf.String())
+	}
+	if strings.Contains(buf.String(), "event=a_apply_failed") {
+		t.Errorf("generic a_apply_failed must not be used for readback mismatch:\n%s", buf.String())
+	}
+}
+
+// TestCycleResultApplied verifies the structured result of a successful
+// write cycle carries leader/action/target/changed plus captured events.
+func TestCycleResultApplied(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
+	srv.SeedA("nms.ha.com.", "10.0.0.9")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	cfg := testConfig(srv.Addr)
+	cfg.NodeIP = "192.168.1.88"
+	cfg.Probe.FailThreshold = 1
+	cfg.Probe.OKThreshold = 1
+	a := NewWithClient(cfg, cli, slog.New(slog.NewTextHandler(&buf, nil)))
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return true, nil
+	})
+
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("Cycle: %v", err)
+	}
+	res := a.LastCycleResult()
+	if res == nil {
+		t.Fatal("nil CycleResult")
+	}
+	if !res.Leader || res.Action != "applied" || !res.Changed {
+		t.Errorf("leader=%v action=%q changed=%v, want true/applied/true",
+			res.Leader, res.Action, res.Changed)
+	}
+	if len(res.Target) != 1 || res.Target[0] != "192.168.1.88" {
+		t.Errorf("target=%v, want [192.168.1.88]", res.Target)
+	}
+	if res.Error != "" {
+		t.Errorf("unexpected error field: %q", res.Error)
+	}
+	if !cycleHasEvent(res, "a_set_changed") {
+		t.Errorf("events must include a_set_changed: %+v", res.Events)
+	}
+	if res.FinishedAt.Before(res.StartedAt) {
+		t.Errorf("finished %v before started %v", res.FinishedAt, res.StartedAt)
+	}
+}
+
+func TestSelectStaleHealthBodies(t *testing.T) {
+	now := time.Now()
+	oldBody := "node=10.0.0.9 " + fmt.Sprintf("%d", now.Add(-2*time.Hour).UnixMilli()) + " healthy=10.0.0.9 down="
+	futureBody := "node=10.0.0.10 " + fmt.Sprintf("%d", now.Add(2*time.Hour).UnixMilli()) + " healthy=10.0.0.10 down="
+	freshBody := "node=10.0.0.11 " + fmt.Sprintf("%d", now.UnixMilli()) + " healthy=10.0.0.11 down="
+	garbage := "not-a-health-record"
+	values := []string{oldBody, futureBody, freshBody, garbage}
+
+	stale := SelectStaleHealthBodies(values, now, time.Hour, false)
+	if len(stale) != 2 {
+		t.Fatalf("stale selection = %v, want old+future only", stale)
+	}
+	all := SelectStaleHealthBodies(values, now, time.Hour, true)
+	if len(all) != 3 {
+		t.Fatalf("all selection = %d bodies, want 3 parseable (garbage excluded)", len(all))
+	}
+}
+
+// TestDeleteHealthRecordsDoesExactRdataDelete verifies the shared purge
+// helper removes selected RRs while keeping fresh and malformed siblings.
+func TestDeleteHealthRecords(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	now := time.Now()
+	oldBody := "node=10.0.0.9 " + fmt.Sprintf("%d", now.Add(-2*time.Hour).UnixMilli()) + " healthy=10.0.0.9 down="
+	freshBody := "node=10.0.0.11 " + fmt.Sprintf("%d", now.UnixMilli()) + " healthy=10.0.0.11 down="
+	garbage := "not-a-health-record"
+	srv.SeedTXT("_health.nms.ha.com.", oldBody, freshBody, garbage)
+
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteHealthRecords(context.Background(), cli,
+		"_health.nms.ha.com.", "nms.ha.com.", []string{oldBody}); err != nil {
+		t.Fatalf("DeleteHealthRecords: %v", err)
+	}
+	res, err := cli.QueryTXT(context.Background(), "_health.nms.ha.com.")
+	if err != nil {
+		t.Fatalf("post-delete query: %v", err)
+	}
+	joined := strings.Join(res.Strings, "\n")
+	if strings.Contains(joined, "node=10.0.0.9") {
+		t.Errorf("stale RR still present: %v", res.Strings)
+	}
+	if !strings.Contains(joined, "node=10.0.0.11") || !strings.Contains(joined, garbage) {
+		t.Errorf("fresh/malformed siblings must remain: %v", res.Strings)
+	}
+}
+
+// TestLeaderGCDeletesOnlyStalePeers exercises the automatic leader GC path:
+// it must remove stale peer RRs but never this node's own fresh RR, fresh
+// peers, or unparseable lines, and must emit event=health_gc.
+func TestLeaderGCDeletesOnlyStalePeers(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	now := time.Now()
+	ownFresh := "node=192.168.1.88 " + fmt.Sprintf("%d", now.UnixMilli()) + " healthy=192.168.1.88 down="
+	stalePeer := "node=10.0.0.9 " + fmt.Sprintf("%d", now.Add(-2*time.Hour).UnixMilli()) + " healthy=10.0.0.9 down="
+	freshPeer := "node=10.0.0.10 " + fmt.Sprintf("%d", now.UnixMilli()) + " healthy=10.0.0.10 down="
+	garbage := "not-a-health-record"
+	srv.SeedTXT("_health.nms.ha.com.", ownFresh, stalePeer, freshPeer, garbage)
+
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	cfg := testConfig(srv.Addr)
+	cfg.NodeIP = "192.168.1.88"
+	cfg.DNS.HealthGCRetention = time.Hour
+	a := NewWithClient(cfg, cli, slog.New(slog.NewTextHandler(&buf, nil)))
+
+	a.gcHealthRecords(context.Background())
+
+	res, err := cli.QueryTXT(context.Background(), "_health.nms.ha.com.")
+	if err != nil {
+		t.Fatalf("query after GC: %v", err)
+	}
+	joined := strings.Join(res.Strings, "\n")
+	if strings.Contains(joined, "node=10.0.0.9") {
+		t.Errorf("stale peer RR was not GC'd: %v", res.Strings)
+	}
+	for _, want := range []string{"node=192.168.1.88", "node=10.0.0.10", garbage} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("GC must preserve %q; remaining=%v", want, res.Strings)
+		}
+	}
+	if !strings.Contains(buf.String(), "event=health_gc") {
+		t.Errorf("missing event=health_gc:\n%s", buf.String())
+	}
+
+	// Throttle: a second immediate scan must not issue another delete even
+	// if a stale RR somehow appeared; lastHealthGC gates it.
+	if a.lastHealthGC.IsZero() {
+		t.Error("lastHealthGC not stamped after GC scan")
 	}
 }

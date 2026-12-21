@@ -192,6 +192,26 @@ func TestValidateSharedIntervalBound(t *testing.T) {
 	}
 }
 
+func TestValidateSharedIntervalFailsClosedWhenBoundUnavailable(t *testing.T) {
+	// lease.ttl shorter than the worst-case cycle budget makes
+	// MaxSharedInterval() return 0; publishing any positive cluster interval
+	// must be rejected instead of skipping the bound check.
+	cfg := Default() // watchdog=15s -> cycle=13s
+	cfg.Lease.TTL = 10 * time.Second
+	if got := cfg.MaxSharedInterval(); got != 0 {
+		t.Fatalf("MaxSharedInterval = %s, want 0 for unsafe lease/cycle combination", got)
+	}
+	if err := cfg.ValidateSharedInterval(2 * time.Second); err == nil {
+		t.Error("any shared interval must be rejected when the safety bound is <= 0")
+	}
+
+	// A non-positive lease TTL is the other way to lose the bound.
+	cfg.Lease.TTL = 0
+	if err := cfg.ValidateSharedInterval(2 * time.Second); err == nil {
+		t.Error("shared interval must be rejected when lease.ttl is unset")
+	}
+}
+
 func TestValidateLeaseCycleBudget(t *testing.T) {
 	base := func() *Config {
 		c, err := Parse([]byte("site: A\nnode_ip: 192.168.1.88\n"))
@@ -220,5 +240,66 @@ func TestValidateLeaseCycleBudget(t *testing.T) {
 	if err := tight.Validate(); err == nil ||
 		!strings.Contains(err.Error(), "worst-case cycle budget") {
 		t.Fatalf("expected cycle-budget error, got %v", err)
+	}
+}
+
+func TestDNSTimeoutAndServerList(t *testing.T) {
+	d := Default().DNS
+	if d.TimeoutOrDefault() != DefaultDNSTimeout {
+		t.Errorf("zero/default timeout = %s, want %s", d.TimeoutOrDefault(), DefaultDNSTimeout)
+	}
+	d.Timeout = 750 * time.Millisecond
+	if d.TimeoutOrDefault() != 750*time.Millisecond {
+		t.Errorf("configured timeout not honored: %s", d.TimeoutOrDefault())
+	}
+
+	d.Server = "10.0.0.1:53"
+	d.FallbackServers = []string{"10.0.0.2:53", "10.0.0.1:53", "  ", "10.0.0.3:53"}
+	got := d.ServerList()
+	want := []string{"10.0.0.1:53", "10.0.0.2:53", "10.0.0.3:53"}
+	if len(got) != len(want) {
+		t.Fatalf("ServerList = %v, want %v (dedupe/empty)", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ServerList = %v, want order %v", got, want)
+		}
+	}
+}
+
+func TestValidateDNSFailoverAndGC(t *testing.T) {
+	base := func() *Config {
+		c, err := Parse([]byte("site: A\nnode_ip: 192.168.1.88\n"))
+		if err != nil {
+			t.Fatalf("parse: %v", err)
+		}
+		return c
+	}
+	badFallback := base()
+	badFallback.DNS.FallbackServers = []string{"no-port"}
+	if err := badFallback.Validate(); err == nil ||
+		!strings.Contains(err.Error(), "fallback_servers[0]") {
+		t.Errorf("expected fallback host:port error, got %v", err)
+	}
+
+	negTimeout := base()
+	negTimeout.DNS.Timeout = -time.Second
+	if err := negTimeout.Validate(); err == nil ||
+		!strings.Contains(err.Error(), "dns.timeout") {
+		t.Errorf("expected dns.timeout error, got %v", err)
+	}
+
+	negGC := base()
+	negGC.DNS.HealthGCRetention = -time.Minute
+	if err := negGC.Validate(); err == nil ||
+		!strings.Contains(err.Error(), "health_gc_retention") {
+		t.Errorf("expected health_gc_retention error, got %v", err)
+	}
+
+	// Zero retention disables leader GC and must validate.
+	gcOff := base()
+	gcOff.DNS.HealthGCRetention = 0
+	if err := gcOff.Validate(); err != nil {
+		t.Errorf("zero health_gc_retention should be allowed (disabled), got %v", err)
 	}
 }

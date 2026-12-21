@@ -5,20 +5,36 @@
 //   - UPDATE with prerequisite CAS (nxrrset / yxrrset)
 //   - TSIG sign/verify on request and response
 //
-// NOTE: this is test infrastructure, not a production DNS server.
-package dnscli
+// NOTE: this is test infrastructure, not a production DNS server. It lives
+// in its own importable package (instead of a non-test file in package
+// dnscli) so it is never compiled into the shipped gslb binary, while tests
+// in other packages (agent, lease, ...) can reuse the same fake server.
+package dnsctest
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 
 	"codeberg.org/miekg/dns"
 	"codeberg.org/miekg/dns/rdata"
 )
+
+// ensureDot normalizes an owner name to an FQDN. It is a local copy of the
+// dnscli helper so this package does not import gslb/internal/dnscli (which
+// would create an import cycle for dnscli's own white-box tests).
+func ensureDot(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.TrimSuffix(s, ".") + "."
+}
 
 // TestServer is a tiny authoritative server used by tests.
 type TestServer struct {
@@ -32,6 +48,20 @@ type TestServer struct {
 	updates  int
 	requests int // all syntactically valid requests received
 	dropNext int // ask the server to ignore the next N requests
+
+	// truncateUDP makes UDP answers set TC and return an empty body (as a
+	// real server does when the answer does not fit the advertised buffer).
+	// TCP answers are always full.
+	truncateUDP bool
+	tcpAddr     string
+
+	// failQuery maps an FQDN to the RCODE returned for its read queries
+	// (TXT/A), so tests can exercise DNS read-error fail-safe paths.
+	failQuery map[string]uint16
+
+	// aOverride pins A query answers for a name regardless of UPDATE-applied
+	// state, simulating a write whose read-back set does not match.
+	aOverride map[string][]string
 }
 
 // StartTestServer starts a UDP DNS server on an ephemeral localhost port.
@@ -41,27 +71,62 @@ func StartTestServer(t *testing.T, keyName, secret string) *TestServer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	// Windows/Hyper-V may reserve selected ephemeral ports per protocol
+	// (WSAEACCES on the matching TCP bind even though UDP succeeded); retry
+	// with a fresh port pair instead of making whole test runs flaky.
+	var pc net.PacketConn
+	var ln net.Listener
+	for attempt := 0; attempt < 10; attempt++ {
+		pc, err = net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			continue
+		}
+		ln, err = net.Listen("tcp", pc.LocalAddr().String())
+		if err == nil {
+			break
+		}
+		_ = pc.Close()
+	}
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("dnsctest: bind UDP/TCP test server after retries: %v", err)
 	}
 	s := &TestServer{
-		Addr:   pc.LocalAddr().String(),
-		secret: raw,
-		txt:    make(map[string][]string),
-		a:      make(map[string][]string),
-		aTTL:   make(map[string]uint32),
+		Addr:      pc.LocalAddr().String(),
+		secret:    raw,
+		txt:       make(map[string][]string),
+		a:         make(map[string][]string),
+		aTTL:      make(map[string]uint32),
+		tcpAddr:   ln.Addr().String(),
+		failQuery: make(map[string]uint16),
+		aOverride: make(map[string][]string),
 	}
 	go s.serve(pc)
-	t.Cleanup(func() { _ = pc.Close() })
+	go s.serveTCP(ln)
+	t.Cleanup(func() { _ = pc.Close(); _ = ln.Close() })
 	return s
 }
 
-// SeedTXT prepopulates a TXT RRset (one character-string).
-func (s *TestServer) SeedTXT(name, value string) {
+// SetTruncateUDP makes UDP responses set TC with an empty body while TCP
+// answers stay complete. Used to exercise the TC -> TCP fallback.
+func (s *TestServer) SetTruncateUDP(on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.txt[ensureDot(name)] = []string{value}
+	s.truncateUDP = on
+}
+
+// SetFailQuery makes read queries (TXT/A) for name return the given RCODE
+// (e.g. dns.RcodeServerFailure). name is normalized to an FQDN.
+func (s *TestServer) SetFailQuery(name string, rcode uint16) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failQuery[ensureDot(name)] = rcode
+}
+
+// SeedTXT prepopulates a TXT RRset, one character-string per value.
+func (s *TestServer) SeedTXT(name string, values ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.txt[ensureDot(name)] = append([]string{}, values...)
 }
 
 // SeedA prepopulates an A RRset.
@@ -69,6 +134,20 @@ func (s *TestServer) SeedA(name string, ips ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.a[ensureDot(name)] = append([]string{}, ips...)
+}
+
+// SetQueryAPin forces A queries for name to answer with ips (TTL 30),
+// bypassing the UPDATE-applied store. Pass no IPs to remove the pin and
+// restore normal store-backed answers.
+func (s *TestServer) SetQueryAPin(name string, ips ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := ensureDot(name)
+	if len(ips) == 0 {
+		delete(s.aOverride, n)
+		return
+	}
+	s.aOverride[n] = append([]string{}, ips...)
 }
 
 // UpdateCount returns how many UPDATE messages were applied.
@@ -90,6 +169,13 @@ func (s *TestServer) Requests() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.requests
+}
+
+// TCPAddr returns the TCP listener address (empty when unavailable).
+func (s *TestServer) TCPAddr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tcpAddr
 }
 
 // DropNext makes the server silently ignore the next n requests (simulates
@@ -120,11 +206,63 @@ func (s *TestServer) serve(pc net.PacketConn) {
 		}
 		s.mu.Unlock()
 		resp := s.handle(msg)
+		s.mu.Lock()
+		trunc := s.truncateUDP
+		s.mu.Unlock()
+		if trunc {
+			// Like a real server: TC set, question echoed, no answers (the
+			// real BIND would not include the full RRset, so no response
+			// TSIG can be valid for it). Clients must see TC and go TCP.
+			rr := &dns.Msg{}
+			rr.ID = resp.ID
+			rr.Response = true
+			rr.Truncated = true
+			rr.Rcode = resp.Rcode
+			rr.Question = resp.Question
+			resp = rr
+		}
 		if err := resp.Pack(); err != nil {
 			continue
 		}
 		data := resp.Data
 		_, _ = pc.WriteTo(data[2:], addr) // strip TCP framing prefix for UDP
+	}
+}
+
+// serveTCP answers length-prefixed DNS messages over TCP (no TC, full body).
+func (s *TestServer) serveTCP(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go func(c net.Conn) {
+			defer func() { _ = c.Close() }()
+			hdr := make([]byte, 2)
+			if _, err := io.ReadFull(c, hdr); err != nil {
+				return
+			}
+			n := int(hdr[0])<<8 | int(hdr[1])
+			body := make([]byte, n)
+			if _, err := io.ReadFull(c, body); err != nil {
+				return
+			}
+			msg := &dns.Msg{Data: append([]byte{0, 0}, body...)}
+			if err := msg.Unpack(); err != nil {
+				return
+			}
+			s.mu.Lock()
+			s.requests++
+			s.mu.Unlock()
+			resp := s.handle(msg)
+			if err := resp.Pack(); err != nil {
+				return
+			}
+			data := resp.Data[2:]
+			var fl [2]byte
+			binary.BigEndian.PutUint16(fl[:], uint16(len(data))) //nolint:gosec // test payload < 64KiB
+			_, _ = c.Write(append(fl[:], data...))
+		}(conn)
 	}
 }
 
@@ -175,6 +313,10 @@ func (s *TestServer) handleQuery(req *dns.Msg, resp *dns.Msg) {
 	name := ensureDot(q.Header().Name)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if rcode, ok := s.failQuery[name]; ok {
+		resp.Rcode = rcode
+		return
+	}
 	switch dns.RRToType(q) {
 	case dns.TypeTXT:
 		vals, ok := s.txt[name]
@@ -190,6 +332,9 @@ func (s *TestServer) handleQuery(req *dns.Msg, resp *dns.Msg) {
 		}
 	case dns.TypeA:
 		ips, ok := s.a[name]
+		if pinned, pinnedOK := s.aOverride[name]; pinnedOK {
+			ips, ok = pinned, true
+		}
 		if !ok {
 			resp.Rcode = dns.RcodeNameError
 			return
@@ -249,6 +394,21 @@ func (s *TestServer) handleUpdate(req, resp *dns.Msg) {
 				delete(s.a, name)
 			case dns.TypeTXT:
 				delete(s.txt, name)
+			}
+		case dns.ClassNONE: // delete the single RR matching NAME/TYPE/RDATA
+			if v, ok := rr.(*dns.TXT); ok {
+				want := strings.Join(v.Txt, "")
+				kept := make([]string, 0, len(s.txt[name]))
+				for _, got := range s.txt[name] {
+					if got != want {
+						kept = append(kept, got)
+					}
+				}
+				if len(kept) == 0 {
+					delete(s.txt, name)
+				} else {
+					s.txt[name] = kept
+				}
 			}
 		case dns.ClassINET:
 			switch v := rr.(type) {

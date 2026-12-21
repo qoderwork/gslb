@@ -26,11 +26,19 @@
    新 zone 首次运行时自动 bootstrap `_config.<zone>`（本机探针/TTL 设置 + 本节点的
    `backends=<ip>@<site>`），其他节点各自追加自己的条目后合并。配置只需 `dns.server`、
    `dns.zone`、`dns.key_file`、`site`、`node_ip`；`service_name`、`config_txt`、
-   `owner_txt`、`key_name` 均可留空并按 zone/key 文件自动推导。
+   `owner_txt`、`health_txt`、`key_name` 均可留空并按 zone/key 文件自动推导。
+   每轮还把本节点健康视图发布为 `_health.<zone>` 中**唯一一条** TXT
+   （`node=<ip> <unixMs> healthy=<ip,...> down=<ip,...>`）：同一 UPDATE 内按完整
+   RDATA 精确删除上一轮旧记录再 ADD，进程首轮先清理本 node 的历史残留，因此 RRset
+   不会随轮次增长，也不会误删其他节点的记录。
 3. 用 RFC 2136 prerequisite CAS 抢占 / 续约 DNS TXT 租约 `_owner.nms.ha.com`。
    只有租约持有者继续后续步骤。
 4. 把 `nms.ha.com` 的 A RRset 对齐到健康 IP：一个 UPDATE 内 `delete + add`，
-   并附带租约文本的 prerequisite。幂等：集合不变不写。写完回读校验。
+   并附带租约文本的 prerequisite。幂等：集合不变不写。写完回读校验。本节点探测到
+   0 个健康后端时，删除 A 前会先读 `_health.<zone>`：若其他节点的新鲜记录仍报告
+   健康 IP，判定为本节点探测路径盲区（`event=probe_blind`），保留 A；若
+   `_health` 读取失败（NXDOMAIN 视为空，其他 RCODE 为错误），为避免在未知状态下
+   盲删，同样保留 A（`event=health_read_error`）。
 
 ## 构建
 
@@ -89,6 +97,18 @@ key 文件的三种给法：
 key name / algorithm，可用于上线前核对。内联 key 是明文写在配置里的，生产优先用
 key 文件。
 
+## DNS 超时与服务器 failover
+
+`dns.timeout`（默认 `2s`）限定单台服务器的 UDP 重试 + TCP 回退总预算，守护进程
+与所有 CLI 子命令共用这一配置。`dns.fallback_servers` 是可选的附加 `host:port`
+服务器有序列表：
+
+- 仅当对主服务器（或前一个 fallback）发生传输级故障（超时/网络错误）时才切换；
+- 收到带任意 RCODE 的 DNS 应答（包括 `SERVFAIL`/`REFUSED`）或 TSIG 校验失败时
+  立即返回，**不**向其他服务器重发，避免已应答/被拒绝的 UPDATE 在另一台上被
+  语义不明地重复执行；
+- `fallback_servers` 留空时行为与之前完全一致（单服务器）。
+
 ## 每台 VM 安装
 
 ```bash
@@ -110,16 +130,40 @@ B：`192.168.21.88`、`192.168.21.99`）。
 gslb validate-config --config /etc/gslb/gslb.yaml
 gslb check                        # DNS / key / 共享配置自检
 gslb config-show                  # 查看当前共享配置 + A 集合
+gslb status [--json]              # 值班视图：owner / 租约剩余 / A 集合 / backends / _health
 gslb set-config --backends '192.168.1.88@A,192.168.21.88@B,192.168.21.99@B' \
                   --ttl 30 --interval 2 --fail 3 --ok 2 --probe https:/nginxHealth:1443
 # 写入 managed=1：此后 backends 归运维所有，运行中的节点不会把自己加回来。
 # 摘节点直接改 --backends 列表即可，无需先停服务。
-gslb once --json                  # 跑一个决策周期（调试用）
+gslb once --json                  # 跑一个决策周期，输出结构化 JSON 结果
+gslb health-purge [--all] [--max-age 1h]
+                                  # 清理超期（默认 >1h）或全部 _health 记录
 gslb uninstall [--purge]
 ```
 
+`gslb once --json` 每轮输出一个结构化结果：`leader`、`action`
+（`applied` / `unchanged` / `kept` / `skipped` / `failed`）、`changed`、`target`、
+`reason`、`skip_reason`（如 `probe_blind`、`health_read_error` 或租约状态原因）、
+本轮 `event=` 记录组成的 `events` 数组（含 `time`/`level`/`event`/属性），以及
+周期失败时的 `error` 字段（进程仍以非零码退出）。
+
+leader 还会按对称的 `dns.health_gc_retention` 时间窗（默认 `1h`，设 `0` 关闭）
+节流清理超龄 peer `_health` 记录（最多每 10 分钟扫描一次），并输出
+`event=health_gc`。退役节点可用 `gslb health-purge` 立即清理；两条清理路径都
+不会删除无法解析的行。
+
 日志写入 `/var/log/gslb/gslb.log`，按大小自动轮转（30 MB × 10 份、保留 30 天、
 gzip）；需要同时输出到 stderr/journald 时设 `log.console: true`。
+
+需要告警的关键事件统一带 `event=` 字段，可直接按它过滤/转发：`leader_acquired`、
+`leader_lost`、`a_set_changed`、`all_down`、`all_down_delete`、`probe_blind`、
+`health_read_error`、`health_gc`、`link_failure`、
+`link_failure_cleared`、`cycle_failing`（连续 3 轮失败时一次）、`cycle_recovered`、
+`readback_mismatch`、`a_apply_failed`。其中 `leader_lost`、`all_down`、`all_down_delete`、
+`probe_blind`、`health_read_error`、`link_failure`、`cycle_failing` 为 WARN 级。
+`readback_mismatch` 表示 UPDATE 已被确认、但写入后回读的 A 集合仍不一致；
+`a_apply_failed` 覆盖其他 apply 错误（读取/UPDATE/查询的传输或 TSIG 失败），
+二者均为 ERROR 级。
 
 本地 YAML **不热加载**：程序启动时读一次，运行中每轮只检查文件的 mtime/size，
 发现变化会打一条 `local config changed on disk; restart gslb to apply` 告警
@@ -139,6 +183,7 @@ gzip）；需要同时输出到 stderr/journald 时设 `log.console: true`。
 - **崩溃恢复**：`Restart=always` + `RestartSec=5s`；`watchdog.seconds` 默认 15s（单轮 `CycleTimeout=13s`），心跳在每个有界步骤后发。租约 TTL 30s，硬崩溃后备节点最多 30s 接管，期间 A 记录保持最后健康集合。
 - **全后端 down**：删除整组 A 记录（客户端快速失败，不留旧 IP）；恢复后重新写入。
 - **TSIG**：所有请求签名，响应强制校验签名；无签名响应直接失败，不再放行。
-- **传输**：经典 DNS over UDP；单次查询 / UPDATE 在超时预算内最多尝试 3 次
-  （对齐 `nsupdate` 默认 UDP 重试思路），丢一个包不会让本轮失败。服务器返回的
-  RCODE 或 TSIG 校验错误不重试，立即返回。
+- **传输**：经典 DNS over UDP，请求携带 EDNS0（`UDPSize=1232`）避免 512 字节截断；
+  响应若仍带 `TC` 位则自动改用 TCP 重发同一请求（重建并重签）。单次查询 / UPDATE
+  在超时预算内最多尝试 3 次（对齐 `nsupdate` 默认 UDP 重试思路），丢一个包不会让本轮
+  失败。服务器返回的 RCODE 或 TSIG 校验错误不重试，立即返回。

@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"strings"
@@ -60,9 +61,12 @@ func NormalizeAlgorithm(raw string) (string, error) {
 	return "", fmt.Errorf("dnscli: unsupported TSIG algorithm %q (supported: %s)", raw, strings.Join(SupportedAlgorithms, ", "))
 }
 
-// Client talks to one authoritative DNS server with a TSIG identity.
+// Client talks to the authoritative DNS servers with a TSIG identity.
+// servers[0] is the primary; the rest are failover targets tried only after a
+// transport-level (network/timeout) failure against an earlier server.
 type Client struct {
-	server    string // host:port
+	server    string // primary host:port (servers[0])
+	servers   []string
 	keyName   string // FQDN with trailing dot
 	algorithm string // canonical TSIG algorithm name
 	signer    dns.TSIGSigner
@@ -100,11 +104,17 @@ func NewWithAlgorithm(server, keyName, keyFile, algorithm string, timeout time.D
 // NewWithOptions is the single entry point for config-driven construction:
 // exactly one of keyFile and inline should be set.
 func NewWithOptions(server, keyName, keyFile, inline, algorithm string, timeout time.Duration) (*Client, error) {
+	return NewWithOptionsServers([]string{server}, keyName, keyFile, inline, algorithm, timeout)
+}
+
+// NewWithOptionsServers is NewWithOptions with an ordered server list
+// (primary first, failover servers after it).
+func NewWithOptionsServers(servers []string, keyName, keyFile, inline, algorithm string, timeout time.Duration) (*Client, error) {
 	key, err := ResolveKey(keyName, keyFile, inline, algorithm)
 	if err != nil {
 		return nil, err
 	}
-	return NewFromKey(server, key, timeout)
+	return NewFromKeyServers(servers, key, timeout)
 }
 
 // NewInline builds a Client from an nsupdate -y style key:
@@ -120,8 +130,23 @@ func NewInline(server, inline, algorithm string, timeout time.Duration) (*Client
 
 // NewFromKey builds a Client from an already resolved key.
 func NewFromKey(server string, key *Key, timeout time.Duration) (*Client, error) {
-	if server == "" || key == nil {
-		return nil, errors.New("dnscli: server and key are required")
+	return NewFromKeyServers([]string{server}, key, timeout)
+}
+
+// NewFromKeyServers builds a Client from an ordered server list and an
+// already resolved key. The first non-empty entry is the primary.
+func NewFromKeyServers(servers []string, key *Key, timeout time.Duration) (*Client, error) {
+	clean := make([]string, 0, len(servers))
+	seen := make(map[string]bool, len(servers))
+	for _, s := range servers {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		clean = append(clean, s)
+	}
+	if len(clean) == 0 || key == nil {
+		return nil, errors.New("dnscli: at least one server and a key are required")
 	}
 	if key.Name == "" || len(key.Secret) == 0 {
 		return nil, errors.New("dnscli: key name and secret are required")
@@ -130,7 +155,8 @@ func NewFromKey(server string, key *Key, timeout time.Duration) (*Client, error)
 		timeout = 2 * time.Second
 	}
 	return &Client{
-		server:    server,
+		server:    clean[0],
+		servers:   clean,
 		keyName:   ensureDot(key.Name),
 		algorithm: key.Algorithm,
 		signer:    dns.HmacTSIG{Secret: key.Secret},
@@ -269,12 +295,64 @@ func ensureDot(s string) string {
 	return strings.TrimSuffix(s, ".") + "."
 }
 
-// roundTrip sends one logically-identical UDP request, rebuilding and
-// re-signing the message for every attempt. A lost datagram (timeout) is
-// retried up to attempts times inside the operation's timeout budget, like
-// nsupdate's default UDP retries. Any DNS response (any RCODE) and a TSIG
-// verification failure end the loop immediately.
+// udpPayload is the EDNS0 UDP buffer size advertised on every request. Without
+// an OPT record responses are limited to 512 bytes; BIND then sets TC and our
+// strict TSIG verification of a truncated answer fails hard. 1232 is the
+// DNS Flag Day safe MTU.
+const udpPayload = 1232
+
+// roundTrip sends one logically-identical request, rebuilding and re-signing
+// the message for every attempt. A lost datagram (timeout) is retried up to
+// attempts times within one server's timeout budget, like nsupdate's default
+// UDP retries. Any DNS response (any RCODE) and a TSIG verification failure
+// end the loop immediately for that server.
+//
+// When a server fails at the transport level (network error/timeout) and
+// another server is configured, the whole operation is retried against the
+// next one. A DNS response carrying an RCODE (e.g. SERVFAIL, prerequisite
+// failure) or a TSIG error is NOT failed over: that would risk re-sending an
+// acknowledged-but-lost UPDATE to a different authoritative server.
 func (c *Client) roundTrip(ctx context.Context, build func() (*dns.Msg, string, error)) (*dns.Msg, error) {
+	var lastErr error
+	for idx, srv := range c.servers {
+		if idx > 0 && ctx.Err() != nil {
+			// Do not spend another full server budget once the caller's
+			// deadline is already done.
+			return nil, ctx.Err()
+		}
+		r, err := c.roundTripOne(ctx, srv, build)
+		if err == nil {
+			return r, nil
+		}
+		lastErr = err
+		if idx == len(c.servers)-1 || !isNetworkFailoverError(err) {
+			return nil, err
+		}
+	}
+	if lastErr == nil {
+		lastErr = context.DeadlineExceeded
+	}
+	return nil, lastErr
+}
+
+// isNetworkFailoverError reports whether err represents a transport-level
+// failure (timeout, refused/reset/unreachable connection) that may be specific
+// to one server path. DNS RCODE errors and TSIG verification errors are
+// deliberately not in this class.
+func isNetworkFailoverError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
+}
+
+// roundTripOne runs the UDP-retry/TCP-fallback exchange against one server
+// within a single c.timeout budget.
+func (c *Client) roundTripOne(ctx context.Context, server string, build func() (*dns.Msg, string, error)) (*dns.Msg, error) {
 	total, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
@@ -298,18 +376,28 @@ func (c *Client) roundTrip(ctx context.Context, build func() (*dns.Msg, string, 
 		if err != nil {
 			return nil, err
 		}
-		// v2 reads with Transport.ReadTimeout (not the ctx deadline), so
-		// build a per-attempt client whose socket timeouts match the
-		// per-attempt budget.
+		m.UDPSize = udpPayload
 		actx, acancel := context.WithTimeout(total, perAttempt)
-		cli := &dns.Client{Transport: dns.NewTransport()}
-		cli.ReadTimeout = perAttempt
-		cli.WriteTimeout = perAttempt
-		if cli.Dialer != nil {
-			cli.Dialer.Timeout = perAttempt
-		}
-		r, _, err := cli.Exchange(actx, m, "udp", c.server)
+		r, _, err := exchangeWith(actx, m, "udp", server, perAttempt)
 		acancel()
+		if err == nil && r.Truncated {
+			// TC bit: answer cut at the transport limit. Retry the same
+			// request over TCP (rebuilt and re-signed) instead of accepting
+			// a truncated body that would fail verification.
+			tcpRemain := time.Until(deadline)
+			if tcpRemain <= 0 {
+				return nil, context.DeadlineExceeded
+			}
+			tm, tmac, berr := build()
+			if berr != nil {
+				return nil, berr
+			}
+			tm.UDPSize = udpPayload
+			tcpCtx, tcpCancel := context.WithTimeout(total, tcpRemain)
+			r, _, err = exchangeWith(tcpCtx, tm, "tcp", server, tcpRemain)
+			tcpCancel()
+			reqMAC = tmac
+		}
 		if err == nil {
 			if verr := c.verify(r, reqMAC); verr != nil {
 				return nil, verr
@@ -333,6 +421,19 @@ func (c *Client) roundTrip(ctx context.Context, build func() (*dns.Msg, string, 
 		lastErr = context.DeadlineExceeded
 	}
 	return nil, lastErr
+}
+
+// exchangeWith sends m over network (udp or tcp) with its own bounded client.
+// v2 reads with Transport.ReadTimeout (not the ctx deadline), so each attempt
+// gets a fresh client whose socket timeouts match its budget.
+func exchangeWith(ctx context.Context, m *dns.Msg, network, server string, timeout time.Duration) (*dns.Msg, time.Duration, error) {
+	cli := &dns.Client{Transport: dns.NewTransport()}
+	cli.ReadTimeout = timeout
+	cli.WriteTimeout = timeout
+	if cli.Dialer != nil {
+		cli.Dialer.Timeout = timeout
+	}
+	return cli.Exchange(ctx, m, network, server)
 }
 
 // parseKeyFile extracts the key name, algorithm and base64 secret from a
@@ -430,7 +531,12 @@ type Update struct {
 	Zone    string   // zone name, for the UPDATE envelope
 	Prereqs []string // RR strings placed in the Answer (prerequisite) section
 	Deletes []string // "<name> <TYPE>" entries whose whole RRset is deleted (ClassANY + empty rdata)
-	Adds    []string // full RR strings, e.g. "svc... 30 IN A 192.168.1.88"
+	// DeleteRRs are full RR strings (same syntax as Adds) identifying one
+	// specific RR to remove, e.g. `_h.x. 60 IN TXT "node=a ..."`. Encoded with
+	// ClassNONE + TTL 0 per RFC 2136 §2.5.2 ("delete an RR from an RRset"),
+	// so sibling RRs in the same RRset are left untouched.
+	DeleteRRs []string
+	Adds      []string // full RR strings, e.g. "svc... 30 IN A 192.168.1.88"
 }
 
 // Apply sends the UPDATE with TSIG and returns:
@@ -451,6 +557,13 @@ func (c *Client) Apply(ctx context.Context, u Update) error {
 		}
 		for _, spec := range u.Deletes {
 			rr, err := newDeleteRRset(spec)
+			if err != nil {
+				return nil, "", err
+			}
+			m.Ns = append(m.Ns, rr)
+		}
+		for _, s := range u.DeleteRRs {
+			rr, err := newDeleteRR(s)
 			if err != nil {
 				return nil, "", err
 			}
@@ -529,6 +642,20 @@ func newDeleteRRset(spec string) (dns.RR, error) {
 	}
 	rr := dns.TypeToRR[code]()
 	*rr.Header() = dns.Header{Name: ensureDot(f[0]), Class: dns.ClassANY}
+	return rr, nil
+}
+
+// newDeleteRR builds the RFC 2136 §2.5.2 "delete an RR from an RRset" record
+// from a full RR string: the parsed TYPE/RDATA identify the RR, while the
+// class is forced to NONE and TTL to 0 as required for deletion.
+func newDeleteRR(s string) (dns.RR, error) {
+	rr, err := dns.New(s)
+	if err != nil {
+		return nil, fmt.Errorf("dnscli: bad delete-rr %q: %w", s, err)
+	}
+	h := rr.Header()
+	h.Class = dns.ClassNONE
+	h.TTL = 0
 	return rr, nil
 }
 

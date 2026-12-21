@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"codeberg.org/miekg/dns"
+
+	"gslb/internal/dnscli/dnsctest"
 )
 
 const testSecret = "dGVzdC1zZWNyZXQ=" // base64("test-secret")
@@ -104,7 +106,7 @@ func TestResolveKeyRejectsConflict(t *testing.T) {
 // Each HMAC the library supports must actually round-trip through a signed
 // query; the fake authoritative server mirrors the request algorithm.
 func TestAllSupportedAlgorithmsSignAndVerify(t *testing.T) {
-	srv := StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A")
 	for _, alg := range SupportedAlgorithms {
 		t.Run(strings.TrimSuffix(alg, "."), func(t *testing.T) {
@@ -229,7 +231,7 @@ func TestApplyBuildsCorrectUpdateMessage(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestQueryTXTRecoversFromDroppedPacket(t *testing.T) {
-	srv := StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A,192.168.21.88@B")
 	srv.DropNext(1) // simulate one lost UDP datagram
 
@@ -250,7 +252,7 @@ func TestQueryTXTRecoversFromDroppedPacket(t *testing.T) {
 }
 
 func TestApplyRecoversFromDroppedPacket(t *testing.T) {
-	srv := StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	srv.SeedTXT("_owner.nms.ha.com.", "192.168.1.88 1 1")
 	srv.DropNext(1)
 
@@ -277,7 +279,7 @@ func TestApplyRecoversFromDroppedPacket(t *testing.T) {
 }
 
 func TestNoRetryOnRcode(t *testing.T) {
-	srv := StartTestServer(t, "ha-dns-key.", testSecret)
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	c, err := NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 1500*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
@@ -303,5 +305,106 @@ func TestVerifyRejectsUnsignedResponse(t *testing.T) {
 	err = c.verify(m, "")
 	if !errors.Is(err, dns.ErrNoTSIG) {
 		t.Errorf("unsigned response error = %v, want ErrNoTSIG", err)
+	}
+}
+
+// UDP gets TC when the answer does not fit (e.g. a large _config TXT); the
+// client must retry the same request over TCP and return the full body.
+func TestTruncatedUDPFallsBackToTCP(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B ttl=30")
+	srv.SetTruncateUDP(true)
+	if srv.TCPAddr() == "" {
+		t.Fatal("test server has no TCP listener")
+	}
+	c, err := NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := c.QueryTXT(context.Background(), "_config.nms.ha.com.")
+	if err != nil {
+		t.Fatalf("QueryTXT should fall back to TCP: %v", err)
+	}
+	if len(res.Strings) != 1 || !strings.Contains(res.Strings[0], "backends=") {
+		t.Errorf("unexpected TXT after TCP fallback: %v", res.Strings)
+	}
+	if got := srv.Requests(); got < 2 {
+		t.Errorf("requests = %d, want at least 2 (udp + tcp)", got)
+	}
+}
+
+func newFailoverTestClient(t *testing.T, servers []string, timeout time.Duration) *Client {
+	t.Helper()
+	key, err := ResolveKey("ha-dns-key.", "", testSecret, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewFromKeyServers(servers, key, timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One attempt per server keeps failover tests fast and deterministic.
+	c.attempts = 1
+	return c
+}
+
+// A transport-level black-hole on the primary must fail over to the next
+// configured server and return its answer.
+func TestFailoverOnTransportTimeout(t *testing.T) {
+	dead := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	dead.DropNext(1_000_000) // ignore every request -> client timeout
+	good := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	good.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
+
+	c := newFailoverTestClient(t, []string{dead.Addr, good.Addr}, 500*time.Millisecond)
+	res, err := c.QueryTXT(context.Background(), "_config.nms.ha.com.")
+	if err != nil {
+		t.Fatalf("QueryTXT should succeed via fallback server: %v", err)
+	}
+	if len(res.Strings) != 1 || !strings.Contains(res.Strings[0], "backends=") {
+		t.Fatalf("unexpected TXT from fallback: %v", res.Strings)
+	}
+}
+
+// A received DNS RCODE (SERVFAIL here) is an authoritative answer, not a
+// transport failure: the client must surface it and must NOT contact a
+// fallback server, avoiding ambiguous duplicate UPDATEs.
+func TestNoFailoverOnRcodeResponse(t *testing.T) {
+	bad := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	bad.SetFailQuery("_config.nms.ha.com.", dns.RcodeServerFailure)
+	good := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	good.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
+
+	c := newFailoverTestClient(t, []string{bad.Addr, good.Addr}, 2*time.Second)
+	_, err := c.QueryTXT(context.Background(), "_config.nms.ha.com.")
+	var re *RcodeError
+	if !errors.As(err, &re) {
+		t.Fatalf("error = %v, want *RcodeError", err)
+	}
+	if re.Rcode != dns.RcodeServerFailure {
+		t.Errorf("rcode = %d, want SERVFAIL(%d)", re.Rcode, dns.RcodeServerFailure)
+	}
+	if got := good.Requests(); got != 0 {
+		t.Errorf("fallback server must not be contacted after an RCODE response; requests=%d", got)
+	}
+}
+
+func TestIsNetworkFailoverError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"deadline", context.DeadlineExceeded, true},
+		{"rcode", &RcodeError{Name: "x.", Rcode: dns.RcodeServerFailure}, false},
+		{"plain error", errors.New("tsig: bad signature"), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isNetworkFailoverError(tc.err); got != tc.want {
+				t.Errorf("isNetworkFailoverError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }

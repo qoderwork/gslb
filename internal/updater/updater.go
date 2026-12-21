@@ -48,6 +48,20 @@ type Result struct {
 	Reason  string
 }
 
+// ReadbackError means the UPDATE was acknowledged but the authoritative
+// read-back does not match the intended state. It is deliberately a distinct
+// type from transport, parsing or prerequisite errors so the agent emits
+// event=readback_mismatch only for a genuine write/read divergence.
+type ReadbackError struct {
+	Detail string
+	Got    []string
+	Want   []string
+}
+
+func (e *ReadbackError) Error() string {
+	return fmt.Sprintf("updater: readback mismatch: %s (got %v want %v)", e.Detail, e.Got, e.Want)
+}
+
 // Apply reconciles the A record to healthyIPs.
 //
 // leaseText is the exact TXT value of the lease this node currently owns; it
@@ -76,7 +90,7 @@ func (u *Updater) Apply(ctx context.Context, healthyIPs []string, leaseText stri
 			res.Reason = "no healthy backends; A set already empty"
 			return res, nil
 		}
-		u.log.Warn("updater: all backends down, deleting A set", "from", curNorm)
+		u.log.Warn("updater: all backends down, deleting A set", "event", "all_down_delete", "from", curNorm)
 		up := dnscli.Update{
 			Zone:    u.zone,
 			Prereqs: []string{fmt.Sprintf(`%s 0 IN TXT "%s"`, u.ownerTxt, escapeTXT(leaseText))},
@@ -97,8 +111,11 @@ func (u *Updater) Apply(ctx context.Context, healthyIPs []string, leaseText stri
 			}
 			got = nil
 		}
-		if len(normalize(got)) != 0 {
-			return res, fmt.Errorf("updater: verify delete failed: still %v", got)
+		if gotNorm := normalize(got); len(gotNorm) != 0 {
+			return res, &ReadbackError{
+				Detail: "A RRset still present after delete",
+				Got:    gotNorm,
+			}
 		}
 		res.Changed = true
 		res.Reason = "all backends down; A set deleted"
@@ -136,8 +153,12 @@ func (u *Updater) Apply(ctx context.Context, healthyIPs []string, leaseText stri
 	if err != nil {
 		return res, fmt.Errorf("updater: verify A: %w", err)
 	}
-	if !equalSet(normalize(got), target) {
-		return res, fmt.Errorf("updater: verify failed: got %v want %v", got, target)
+	if gotNorm := normalize(got); !equalSet(gotNorm, target) {
+		return res, &ReadbackError{
+			Detail: "A set differs after write",
+			Got:    gotNorm,
+			Want:   target,
+		}
 	}
 	res.Changed = true
 	res.Reason = "A set updated and verified"

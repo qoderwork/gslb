@@ -29,7 +29,8 @@ dns:
   server: 10.0.0.72:53
   # Domain/zone from the DNS admin; the names below derive from it when left
   # empty: service_name -> <zone> (apex), config_txt -> _config.<zone>,
-  # owner_txt -> _owner.<zone>, key_name -> the name inside key_file.
+  # owner_txt -> _owner.<zone>, health_txt -> _health.<zone>,
+  # key_name -> the name inside key_file.
   zone: nms.ha.com.
   # TSIG key source. Use either key_file (BIND format, preferred) or key
   # (nsupdate -y style "alg:name:base64"), never both. The algorithm is read
@@ -42,8 +43,24 @@ dns:
   service_name: ""
   config_txt: ""
   owner_txt: ""
+  health_txt: ""
   key_name: ""
   record_ttl: 30
+  # Per-server DNS exchange budget (UDP retries + TCP fallback). Omit or set
+  # 0 to use the built-in default of 2s.
+  timeout: 2s
+  # Optional additional authoritative servers (host:port), tried in order
+  # only after a transport-level network error/timeout against the primary or
+  # an earlier fallback. A received DNS response with any RCODE (e.g.
+  # SERVFAIL) or a TSIG verification failure does NOT trigger failover, so a
+  # rejected/answered UPDATE is never re-sent to another server ambiguously.
+  # Leave empty for single-server operation.
+  fallback_servers: []
+  # Leader-side automatic garbage collection of peer _health RRs whose age
+  # (in either direction) exceeds this window. 1h is the default; set 0 to
+  # disable automatic GC. Manual cleanup is always available via
+  # `gslb health-purge --max-age 1h` (and `--all`).
+  health_gc_retention: 1h
 
 lease:
   # ttl must stay larger than one worst-case cycle plus the interval: the
