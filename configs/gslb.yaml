@@ -102,8 +102,8 @@ metrics:
 
 # Optional outbound webhook for critical events (empty url = disabled).
 # Built-in allow-list: leader_lost, all_down, all_down_delete,
-# readback_mismatch, cycle_failing, probe_blind, link_failure,
-# health_read_error.
+# readback_mismatch, cycle_failing, cycle_recovered, probe_blind,
+# link_failure, health_read_error. Delivery is async via a bounded queue.
 alert:
   url: ""
   timeout: 3s

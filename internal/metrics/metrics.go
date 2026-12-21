@@ -47,7 +47,9 @@ func New() *Collector {
 }
 
 // CycleSample is the per-cycle data snapshot the agent pushes after each
-// decision round.
+// decision round. Event counters are intentionally separate (ObserveEvent):
+// Run-level events such as cycle_failing happen outside a Cycle and share the
+// single event dispatch path.
 type CycleSample struct {
 	Owner          bool
 	LeaseRemaining time.Duration
@@ -57,7 +59,18 @@ type CycleSample struct {
 	Backends       int
 	TargetSet      int
 	Success        bool
-	Events         []string // unique event names emitted during the cycle
+}
+
+// ObserveEvent increments the named gslb_events_total counter once. It is
+// safe for concurrent use and is the single counting entry point for both
+// per-Cycle and Run-level events.
+func (c *Collector) ObserveEvent(name string) {
+	if name == "" {
+		return
+	}
+	c.eventsTotalMu.Lock()
+	defer c.eventsTotalMu.Unlock()
+	c.eventsTotal[name]++
 }
 
 // Observe records one finished cycle.
@@ -82,11 +95,6 @@ func (c *Collector) Observe(s CycleSample) {
 	} else {
 		c.cyclesFailed.Add(1)
 	}
-	c.eventsTotalMu.Lock()
-	for _, e := range s.Events {
-		c.eventsTotal[e]++
-	}
-	c.eventsTotalMu.Unlock()
 }
 
 // Text returns the Prometheus text exposition body (used by `gslb metrics`

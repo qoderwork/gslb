@@ -23,6 +23,7 @@ var CriticalEvents = []string{
 	"all_down_delete",
 	"readback_mismatch",
 	"cycle_failing",
+	"cycle_recovered",
 	"probe_blind",
 	"link_failure",
 	"health_read_error",

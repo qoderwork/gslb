@@ -78,9 +78,109 @@ type Agent struct {
 	// metrics collects per-cycle gauges/counters exposed on /metrics.
 	metrics *metrics.Collector
 
-	// notifier POSTs critical events to a webhook (nil when disabled).
-	notifier *alert.Notifier
+	// events is the single outbound path for event counters and webhooks.
+	// It decouples delivery from the Cycle context/lifetime so Run-level
+	// events (cycle_failing/cycle_recovered) are dispatched too and a slow
+	// webhook can never block the control loop.
+	events *eventBus
 }
+
+// eventBusQueueSize bounds pending webhook payloads. Events are infrequent and
+// deduped per round, so 128 gives ample burst headroom; overflow drops the
+// webhook copy (the structured log and metrics counter are still emitted).
+const eventBusQueueSize = 128
+
+// eventBus owns one background worker that POSTs webhooks. Metrics counting
+// happens synchronously in publish so it is never lost to queue overflow.
+type eventBus struct {
+	notifier *alert.Notifier
+	metrics  *metrics.Collector
+	log      *slog.Logger
+
+	queue chan alert.Payload
+	done  chan struct{}
+	once  sync.Once
+
+	// closeMu guards send-vs-close: publish holds RLock across the enqueue so
+	// Close can never close the channel while a send is in flight.
+	closeMu sync.RWMutex
+	closed  bool
+}
+
+func newEventBus(n *alert.Notifier, m *metrics.Collector, log *slog.Logger) *eventBus {
+	b := &eventBus{
+		notifier: n,
+		metrics:  m,
+		log:      log,
+		queue:    make(chan alert.Payload, eventBusQueueSize),
+		done:     make(chan struct{}),
+	}
+	if n != nil {
+		go b.worker()
+	} else {
+		close(b.done)
+	}
+	return b
+}
+
+func (b *eventBus) worker() {
+	defer close(b.done)
+	for p := range b.queue {
+		// Deliberately detached from the Cycle/Run context: an event emitted
+		// as the cycle deadline expires must still get its own timeout budget.
+		b.notifier.Notify(context.Background(), p)
+	}
+}
+
+// publish counts the event and best-effort enqueues its webhook. It never
+// blocks the caller: a full queue drops only the webhook delivery. Publishing
+// after Close is a safe no-op.
+func (b *eventBus) publish(p alert.Payload) {
+	if b == nil {
+		return
+	}
+	if b.metrics != nil && p.Event != "" {
+		b.metrics.ObserveEvent(p.Event)
+	}
+	if b.notifier == nil || p.Event == "" {
+		return
+	}
+	b.closeMu.RLock()
+	defer b.closeMu.RUnlock()
+	if b.closed {
+		return
+	}
+	select {
+	case b.queue <- p:
+	default:
+		b.log.Warn("alert queue full; dropping webhook event", "event", p.Event)
+	}
+}
+
+// Close flushes queued webhooks until the queue drains or timeout elapses.
+// Safe to call more than once; concurrent publish calls are safe.
+func (b *eventBus) Close(timeout time.Duration) {
+	if b == nil || b.notifier == nil {
+		return
+	}
+	b.once.Do(func() {
+		b.closeMu.Lock()
+		b.closed = true
+		close(b.queue)
+		b.closeMu.Unlock()
+	})
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-b.done:
+	case <-t.C:
+		b.log.Warn("alert dispatcher close timed out; queued webhooks may be lost",
+			"timeout", timeout)
+	}
+}
+
+// CloseEvents flushes pending webhooks on process/one-shot exit.
+func (a *Agent) CloseEvents(timeout time.Duration) { a.events.Close(timeout) }
 
 // CycleResult is the structured outcome of one Cycle, consumed by
 // `gslb once --json`. It deliberately contains only decision data (no TSIG
@@ -288,6 +388,8 @@ func New(cfg *config.Config, log *slog.Logger) (*Agent, error) {
 	up := updater.New(dnsClient, cfg.DNS.Zone, cfg.DNS.ServiceName, cfg.DNS.OwnerTxt,
 		cfg.DNS.RecordTTL, log)
 
+	mc := metrics.New()
+	notifier := alert.New(cfg.Alert.URL, cfg.Alert.Events, cfg.Alert.Timeout, log)
 	return &Agent{
 		cfg:             cfg,
 		dns:             dnsClient,
@@ -297,8 +399,8 @@ func New(cfg *config.Config, log *slog.Logger) (*Agent, error) {
 		log:             log,
 		currentInterval: cfg.Probe.Interval,
 		cycleEvents:     eventSink,
-		metrics:         metrics.New(),
-		notifier:        alert.New(cfg.Alert.URL, cfg.Alert.Events, cfg.Alert.Timeout, log),
+		metrics:         mc,
+		events:          newEventBus(notifier, mc, log),
 	}, nil
 }
 
@@ -312,9 +414,11 @@ func NewWithClient(cfg *config.Config, dnsClient *dnscli.Client, log *slog.Logge
 		cfg.Lease.TTL, cfg.Lease.RenewInterval, log)
 	up := updater.New(dnsClient, cfg.DNS.Zone, cfg.DNS.ServiceName, cfg.DNS.OwnerTxt,
 		cfg.DNS.RecordTTL, log)
+	mc := metrics.New()
+	notifier := alert.New(cfg.Alert.URL, cfg.Alert.Events, cfg.Alert.Timeout, log)
 	return &Agent{cfg: cfg, dns: dnsClient, probe: chk, lease: leaseMgr, updater: up,
 		log: log, currentInterval: cfg.Probe.Interval, cycleEvents: eventSink,
-		metrics: metrics.New()}
+		metrics: mc, events: newEventBus(notifier, mc, log)}
 }
 
 // WatchConfig enables the "changed on disk, restart required" warning. It is
@@ -885,26 +989,24 @@ func (a *Agent) Cycle(ctx context.Context, heartbeat ...func()) (retErr error) {
 			a.cycleEvents.end()
 		}
 		a.lastCycle = result
-		if a.notifier != nil {
-			for _, e := range result.Events {
-				a.notifier.Notify(ctx, alert.Payload{
-					Event:   e.Event,
-					Node:    a.cfg.NodeIP,
-					Message: e.Message,
-					Time:    e.Time,
-					Attrs:   e.Attrs,
-				})
+		// Dispatch each unique event once. The bus counts it in metrics and
+		// enqueues the webhook asynchronously with a detached context, so a
+		// slow/dead endpoint can never stall this defer (and the watchdog).
+		seen := make(map[string]bool, len(result.Events))
+		for _, e := range result.Events {
+			if e.Event == "" || seen[e.Event] {
+				continue
 			}
+			seen[e.Event] = true
+			a.events.publish(alert.Payload{
+				Event:   e.Event,
+				Node:    a.cfg.NodeIP,
+				Message: e.Message,
+				Time:    e.Time,
+				Attrs:   e.Attrs,
+			})
 		}
 		if a.metrics != nil {
-			evs := make([]string, 0, len(result.Events))
-			seen := make(map[string]bool, len(result.Events))
-			for _, e := range result.Events {
-				if e.Event != "" && !seen[e.Event] {
-					seen[e.Event] = true
-					evs = append(evs, e.Event)
-				}
-			}
 			a.metrics.Observe(metrics.CycleSample{
 				Owner:          result.Leader,
 				LeaseRemaining: sampleLease,
@@ -914,7 +1016,6 @@ func (a *Agent) Cycle(ctx context.Context, heartbeat ...func()) (retErr error) {
 				Backends:       sampleBackends,
 				TargetSet:      len(result.Target),
 				Success:        retErr == nil,
-				Events:         evs,
 			})
 		}
 	}()
@@ -1125,26 +1226,47 @@ func (a *Agent) Run(ctx context.Context, heartbeat func()) error {
 		cycleCtx, cancel := context.WithTimeout(ctx, a.cfg.CycleTimeout())
 		err := a.Cycle(cycleCtx, heartbeat)
 		cancel()
-		if err != nil {
-			// One failed cycle must not kill the agent: the next tick retries.
-			// Log one line per failure, then distinguish sustained failure
-			// only once (consecutiveErr >= 3) so a flapping DNS server does
-			// not flood the log with the same message.
-			a.consecutiveEr++
-			a.log.Error("agent: cycle failed", "err", err,
-				"consecutive", a.consecutiveEr)
-			if a.consecutiveEr == 3 {
-				a.log.Warn("agent: cycle is failing repeatedly", "event", "cycle_failing",
-					"consecutive", a.consecutiveEr)
-			}
-		} else if a.consecutiveEr > 0 {
-			a.consecutiveEr = 0
-			a.log.Info("agent: cycle recovered", "event", "cycle_recovered")
-		}
+		a.reportCycleOutcome(err)
 		if !waitNextCycle(ctx, a.interval(), heartbeat) {
 			a.log.Info("agent: stopping")
 			return nil
 		}
+	}
+}
+
+// reportCycleOutcome tracks consecutive cycle failures and emits the
+// one-shot cycle_failing (after 3 consecutive failures) / cycle_recovered
+// events through the shared event bus. These transitions live outside Cycle,
+// so the per-Cycle sink has already been closed; without an explicit bus
+// dispatch they would never reach webhooks or gslb_events_total.
+func (a *Agent) reportCycleOutcome(err error) {
+	if err != nil {
+		// One failed cycle must not kill the agent: the next tick retries.
+		// Log one line per failure, then distinguish sustained failure only
+		// once so a flapping DNS server does not flood the same message.
+		a.consecutiveEr++
+		a.log.Error("agent: cycle failed", "err", err,
+			"consecutive", a.consecutiveEr)
+		if a.consecutiveEr == 3 {
+			a.log.Warn("agent: cycle is failing repeatedly", "event", "cycle_failing",
+				"consecutive", a.consecutiveEr)
+			a.events.publish(alert.Payload{
+				Event: "cycle_failing",
+				Node:  a.cfg.NodeIP,
+				Time:  time.Now(),
+				Attrs: map[string]any{"consecutive": a.consecutiveEr},
+			})
+		}
+		return
+	}
+	if a.consecutiveEr > 0 {
+		a.consecutiveEr = 0
+		a.log.Info("agent: cycle recovered", "event", "cycle_recovered")
+		a.events.publish(alert.Payload{
+			Event: "cycle_recovered",
+			Node:  a.cfg.NodeIP,
+			Time:  time.Now(),
+		})
 	}
 }
 

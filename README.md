@@ -183,9 +183,13 @@ gslb uninstall [--purge]
   loopback by default so a local Prometheus (or firewall rules) controls access.
 - **Alert webhook**: set `alert.url: "https://..."` to POST critical events as JSON
   (`event`/`node`/`message`/`time`/`attrs`). Default allow-list: `leader_lost`, `all_down`,
-  `all_down_delete`, `readback_mismatch`, `cycle_failing`, `probe_blind`, `link_failure`,
-  `health_read_error` (override with `alert.events`). Delivery is best-effort (3s timeout, no retry);
-  failures log a Warn with `event=alert_failed` and never block the control loop.
+  `all_down_delete`, `readback_mismatch`, `cycle_failing`, `cycle_recovered`, `probe_blind`,
+  `link_failure`, `health_read_error` (override with `alert.events`). Delivery is asynchronous
+  through a bounded in-memory queue (128 events): each POST gets its own 3s timeout with no retry
+  and a detached context, so a slow/dead endpoint never blocks a cycle or starves the watchdog;
+  if the queue fills, only the webhook copy is dropped (the structured log line and
+  `gslb_events_total` counter remain). `run`/`once` flush queued events for up to 3s on exit.
+  Delivery failures log a Warn with `event=alert_failed`.
 
 `gslb once --json` emits one structured result for the round: `leader`,
 `action` (`applied` / `unchanged` / `kept` / `skipped` / `failed`), `changed`,

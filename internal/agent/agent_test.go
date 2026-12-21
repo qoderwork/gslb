@@ -19,7 +19,6 @@ import (
 
 	"codeberg.org/miekg/dns"
 
-	"gslb/internal/alert"
 	"gslb/internal/config"
 	"gslb/internal/dnscli"
 	"gslb/internal/dnscli/dnsctest"
@@ -1140,7 +1139,6 @@ func TestAlertWebhookReceivesCriticalEvent(t *testing.T) {
 	cfg := testConfig(dnsSrv.Addr)
 	cfg.Alert.URL = srv.URL
 	a := NewWithClient(cfg, cli, quietLog())
-	a.notifier = alert.New(cfg.Alert.URL, cfg.Alert.Events, cfg.Alert.Timeout, quietLog())
 	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) { return true, nil })
 	if err := a.Cycle(context.Background()); err != nil {
 		t.Fatal(err)
@@ -1150,7 +1148,75 @@ func TestAlertWebhookReceivesCriticalEvent(t *testing.T) {
 	if err := a.Cycle(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	// The webhook worker is asynchronous; flush the queue before asserting.
+	a.CloseEvents(2 * time.Second)
 	if got.Load() == 0 || event != "leader_lost" {
 		t.Errorf("webhook calls=%d event=%q, want leader_lost", got.Load(), event)
 	}
+}
+
+// TestRunLevelFailureEventsDispatched locks the P1 fix: cycle_failing and
+// cycle_recovered are produced by the Run loop outside Cycle, so they must
+// still reach the webhook and the gslb_events_total counter via the event bus.
+// The threshold event must fire exactly once even if failures continue.
+func TestRunLevelFailureEventsDispatched(t *testing.T) {
+	gotEvents := make(chan string, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Event string `json:"event"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		select {
+		case gotEvents <- p.Event:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// No DNS client is needed: reportCycleOutcome only touches the event bus.
+	// The default critical allow-list contains both cycle_failing and
+	// cycle_recovered, so no explicit Alert.Events override is needed.
+	cfg := testConfig("127.0.0.1:0")
+	cfg.Alert.URL = srv.URL
+	a := NewWithClient(cfg, nil, quietLog())
+
+	a.reportCycleOutcome(errors.New("dns down 1"))
+	a.reportCycleOutcome(errors.New("dns down 2"))
+	a.reportCycleOutcome(errors.New("dns down 3")) // reaches threshold -> cycle_failing
+	a.reportCycleOutcome(errors.New("dns down 4")) // must not emit a second one
+	a.reportCycleOutcome(nil)                      // recovery -> cycle_recovered
+
+	a.CloseEvents(2 * time.Second) // deterministic flush + happens-before for assertions
+
+	var webhook []string
+drain:
+	for {
+		select {
+		case e := <-gotEvents:
+			webhook = append(webhook, e)
+		default:
+			break drain
+		}
+	}
+	if len(webhook) != 2 || webhook[0] != "cycle_failing" || webhook[1] != "cycle_recovered" {
+		t.Fatalf("webhook events = %v, want [cycle_failing cycle_recovered]", webhook)
+	}
+
+	body := a.Metrics().Text()
+	for _, want := range []string{
+		`gslb_events_total{event="cycle_failing"} 1`,
+		`gslb_events_total{event="cycle_recovered"} 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics output missing %q:\n%s", want, body)
+		}
+	}
+
+	// Late events after Close must be safe no-ops for the webhook path, and
+	// Close itself must be idempotent (no send-on-closed-channel panic).
+	a.reportCycleOutcome(errors.New("late 1"))
+	a.reportCycleOutcome(errors.New("late 2"))
+	a.reportCycleOutcome(errors.New("late 3")) // threshold event, bus already closed
+	a.CloseEvents(time.Second)
 }

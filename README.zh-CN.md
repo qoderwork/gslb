@@ -164,8 +164,10 @@ gslb uninstall [--purge]
   Prometheus 抓取或防火墙控制访问。
 - **告警 webhook**：配置 `alert.url: "https://..."` 后，关键事件会以 JSON（`event`/`node`/`message`/`time`/`attrs`）
   POST 到该地址；默认只发 `leader_lost`、`all_down`、`all_down_delete`、`readback_mismatch`、`cycle_failing`、
-  `probe_blind`、`link_failure`、`health_read_error`，可用 `alert.events` 覆盖。发送是尽力而为（3s 超时，不重试），
-  失败只记 `event=alert_failed` 的 Warn，不阻塞控制循环。
+  `cycle_recovered`、`probe_blind`、`link_failure`、`health_read_error`，可用 `alert.events` 覆盖。发送走有界内存队列
+  （128 条）异步进行：每次 POST 独立 3s 超时、不重试、使用脱离 Cycle 的 context，因此慢/不可达端点不会阻塞控制循环或
+  饿死 watchdog；队列满时只丢弃 webhook 副本（结构化日志与 `gslb_events_total` 计数不受影响）。`run`/`once` 退出前会以
+  最多 3s 等待队列刷空。发送失败只记 `event=alert_failed` 的 Warn。
 
 `gslb once --json` 每轮输出一个结构化结果：`leader`、`action`
 （`applied` / `unchanged` / `kept` / `skipped` / `failed`）、`changed`、`target`、

@@ -157,6 +157,10 @@ func cmdRun(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Flush best-effort webhooks before the logger/file closes. The queue is
+	// normally empty at shutdown; bound the wait so a black-holed endpoint
+	// cannot stall systemd stop beyond its TimeoutStopSec.
+	defer a.CloseEvents(3 * time.Second)
 	a.WatchConfig(*path)
 
 	// Optional Prometheus /metrics endpoint (metrics.listen). Loopback by
@@ -213,6 +217,9 @@ func cmdOnce(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Ensure webhooks emitted by this one-shot round are delivered (or
+	// abandoned after the bounded flush) before the process exits.
+	defer a.CloseEvents(3 * time.Second)
 	// Bound the one-shot cycle by the same worst-case budget as `run`
 	// (watchdog.seconds - 2s), so a black-holed DNS server cannot hang a
 	// manual `gslb once` indefinitely.

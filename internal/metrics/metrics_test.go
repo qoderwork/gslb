@@ -19,9 +19,11 @@ func TestWritePromExposesGaugesAndCounters(t *testing.T) {
 		Backends:       3,
 		TargetSet:      2,
 		Success:        true,
-		Events:         []string{"leader_acquired", "a_set_changed"},
 	})
 	c.Observe(CycleSample{Owner: false, Success: false})
+	c.ObserveEvent("leader_acquired")
+	c.ObserveEvent("a_set_changed")
+	c.ObserveEvent("") // must be ignored rather than emitted
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
