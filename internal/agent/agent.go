@@ -50,6 +50,7 @@ type Agent struct {
 	wasOwner      bool
 	consecutiveEr int
 	lastLinkFail  string
+	lastUntagged  string
 
 	// _health TXT lifecycle: this node keeps exactly one RR. healthReconciled
 	// means leftover RRs from a previous process run were queried and scheduled
@@ -946,6 +947,7 @@ func (a *Agent) Cycle(ctx context.Context, heartbeat ...func()) (retErr error) {
 	a.log.Debug("agent: probe result",
 		"healthy", pr.Healthy, "down", pr.Down, "linkFailure", pr.LinkFailure)
 	a.logLinkFailure(pr)
+	a.logUntaggedBackends(pr)
 	a.writeHealthTXT(ctx, pr)
 	ping()
 
@@ -1093,6 +1095,24 @@ func (a *Agent) logLinkFailure(pr probe.Result) {
 	a.lastLinkFail = key
 	a.log.Warn("agent: link failure guard active; remote IPs kept published",
 		"event", "link_failure", "sites", pr.LinkFailure, "healthy", pr.Healthy)
+}
+
+// logUntaggedBackends logs once per distinct IP set when _config.backends
+// entries omit the @SITE tag. Untagged candidates are not guessed from their
+// IP network, so everything keeps working (probe, lease, A update, all-down
+// delete); only the cross-site link-failure guard cannot cover them — a site
+// link cut would drop those IPs like a service outage. Info level: optional
+// feature, not an error. Event: backends_untagged.
+func (a *Agent) logUntaggedBackends(pr probe.Result) {
+	key := strings.Join(pr.Untagged, ",")
+	if key == a.lastUntagged {
+		return
+	}
+	if key != "" {
+		a.log.Info("agent: backends without @site tag work normally; only cross-site link-failure guard is skipped for them",
+			"event", "backends_untagged", "ips", pr.Untagged, "hint", "backends=ip@SITE,... to enable the guard")
+	}
+	a.lastUntagged = key
 }
 
 // Run starts the loop until ctx is cancelled. sd_notify READY/WATCHDOG are

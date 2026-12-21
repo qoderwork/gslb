@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,11 @@ type Result struct {
 	// (e.g. "connection refused", "context deadline exceeded", "HTTP 502").
 	// Lets all_down logs show why each backend failed.
 	DownErrors map[string]string
+	// Untagged lists candidate IPs that arrived without a @SITE tag. They
+	// work normally (probe, down/healthy split); only the cross-site
+	// link-failure guard does not cover them (no site can be assumed), so the
+	// caller can log a hint. Event: backends_untagged.
+	Untagged []string
 }
 
 type siteState struct {
@@ -128,10 +134,11 @@ func (c *Checker) Check(ctx context.Context, eps []updater.Candidate, port int, 
 		wg.Add(1)
 		go func(i int, ep updater.Candidate) {
 			defer wg.Done()
-			site := ep.Site
-			if site == "" {
-				site = updater.SiteOf(ep.IP)
-			}
+			// Never guess the site from the IP: the same deployment runs on
+			// 192.168.x and customer 172.x nets. An untagged candidate stays
+			// site-less: it gets no cross-site link guard (see below) and
+			// the caller logs a warning.
+			site := strings.ToUpper(strings.TrimSpace(ep.Site))
 			fn := c.checkFn
 			if fn == nil {
 				fn = c.checkOne
@@ -147,11 +154,17 @@ func (c *Checker) Check(ctx context.Context, eps []updater.Candidate, port int, 
 	res := Result{SiteSummary: make(map[string]siteState)}
 
 	// Track per-site totals first so the link-failure guard can be evaluated.
+	// Untagged candidates are counted in SiteSummary[""] as before (the guard
+	// skips ""), and reported separately so the caller can warn.
 	for _, r := range results {
+		if r.site == "" {
+			res.Untagged = append(res.Untagged, r.ep.IP)
+		}
 		s := res.SiteSummary[r.site]
 		s.Total++
 		res.SiteSummary[r.site] = s
 	}
+	sort.Strings(res.Untagged)
 
 	// Decide each endpoint with hysteresis, then apply the link guard.
 	siteHealthy := make(map[string]bool)

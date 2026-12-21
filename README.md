@@ -242,7 +242,13 @@ shared TXT (`gslb set-config`) and take effect on the next cycle.
   checks the combination at startup, and the agent clamps raw TXT edits and
   warns only once per distinct bad value. In a cluster whose nodes use
   different `lease.ttl` values, size it for the **smallest** TTL. Detection
-  time is roughly `fail x interval`.
+  time is roughly `fail x interval`. A `backends=` candidate may carry an
+  `@SITE` tag (e.g. `172.16.5.10@SITE1`) to enable the cross-site link-failure
+  guard; **untagged candidates still work normally** (probe, lease, A update,
+  all-down delete) — they are simply not covered by the link guard, and each
+  node logs one Info hint per untagged IP set (`event=backends_untagged`). The
+  site is **never** guessed from the IP network (lab runs 192.168.x, customer
+  sites differ).
 - **Split-brain**: two locks — lease claim CAS (§5.3) and lease prerequisite on
   every A write (§5.4). `TestStaleLeaderCannotOverwrite` proves a stale leader
   cannot overwrite the successor's record.

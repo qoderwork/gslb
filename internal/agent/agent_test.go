@@ -745,6 +745,70 @@ func TestProbeBlindEventDedup(t *testing.T) {
 	}
 }
 
+// TestUntaggedBackendsWorkWithInfoHint: a _config backends entry without
+// @SITE works normally (base function: probe -> A update / all-down delete)
+// and the agent logs one Info-level hint (event=backends_untagged), never a
+// warning, because the link guard is an optional feature.
+func TestUntaggedBackendsWorkWithInfoHint(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A,172.16.9.20 ttl=30")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	cfg := testConfig(srv.Addr)
+	cfg.Probe.FailThreshold = 1
+	cfg.Probe.OKThreshold = 1
+	a := NewWithClient(cfg, cli, slog.New(slog.NewTextHandler(&buf, nil)))
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return true, nil
+	})
+	for i := 0; i < 3; i++ {
+		if err := a.Cycle(context.Background()); err != nil {
+			t.Fatalf("cycle %d: %v", i+1, err)
+		}
+	}
+	// Base function unaffected: both backends (tagged and untagged) published.
+	ips, err := cli.QueryA(context.Background(), "nms.ha.com.")
+	if err != nil || len(ips) != 2 {
+		t.Fatalf("A = %v (err=%v), want both tagged and untagged healthy: %v",
+			ips, err, buf.String())
+	}
+	if n := strings.Count(buf.String(), "event=backends_untagged"); n != 1 {
+		t.Errorf("backends_untagged count = %d, want exactly 1 across 3 cycles:\n%s", n, buf.String())
+	}
+	if !strings.Contains(buf.String(), "172.16.9.20") || !strings.Contains(buf.String(), "level=INFO") {
+		t.Errorf("hint must be INFO and name the untagged IP:\n%s", buf.String())
+	}
+}
+
+// TestUntaggedBackendsAllDownStillDeletes: without @SITE the base all-down
+// path still deletes the A set (only the link guard is skipped).
+func TestUntaggedBackendsAllDownStillDeletes(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A,172.16.9.20 ttl=30")
+	srv.SeedA("nms.ha.com.", "192.168.1.88", "172.16.9.20")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(srv.Addr)
+	cfg.Probe.FailThreshold = 1
+	cfg.Probe.OKThreshold = 1
+	a := NewWithClient(cfg, cli, quietLog())
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) {
+		return false, io.EOF
+	})
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	ips, err := cli.QueryA(context.Background(), "nms.ha.com.")
+	if err == nil || !dnscli.IsNXDomain(err) {
+		t.Fatalf("expected A set deleted on all-down, got ips=%v err=%v", ips, err)
+	}
+}
+
 func cycleHasEvent(res *CycleResult, name string) bool {
 	if res == nil {
 		return false

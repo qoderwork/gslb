@@ -120,6 +120,53 @@ func TestAllDownNoGuard(t *testing.T) {
 	}
 }
 
+// TestLinkFailureGuardDoesNotGuessSite: a candidate without @SITE must never
+// be assigned a site from its IP network (lab 192.168.x vs customer 172.x),
+// so the guard does not fire and the caller is told the IP is untagged.
+func TestLinkFailureGuardDoesNotGuessSite(t *testing.T) {
+	c := New("A", 1, 1, 100*time.Millisecond, quietLog())
+	c.checkFn = func(_ context.Context, ip string, _ int, _ string, _ string) (bool, error) {
+		return ip == "192.168.1.88", nil
+	}
+	eps := []updater.Candidate{
+		{IP: "192.168.1.88", Site: "A"},
+		{IP: "192.168.21.88"}, // no site tag
+	}
+	r := c.Check(context.Background(), eps, 8080, "tcp", "")
+	if len(r.LinkFailure) != 0 {
+		t.Errorf("guard must not fire for untagged candidates (no IP-based guessing): %+v", r)
+	}
+	if len(r.Down) != 1 || r.Down[0] != "192.168.21.88" {
+		t.Errorf("untagged down candidate should be treated as down: %+v", r)
+	}
+	if len(r.Untagged) != 1 || r.Untagged[0] != "192.168.21.88" {
+		t.Errorf("Untagged = %v, want [192.168.21.88]", r.Untagged)
+	}
+}
+
+// TestLinkFailureGuardWithCustomerNet: tagged candidates on an arbitrary
+// customer network (172.x) still get the guard; only the tag matters.
+func TestLinkFailureGuardWithCustomerNet(t *testing.T) {
+	c := New("SITE1", 1, 1, 100*time.Millisecond, quietLog())
+	c.checkFn = func(_ context.Context, ip string, _ int, _ string, _ string) (bool, error) {
+		return ip == "172.16.5.10", nil
+	}
+	eps := []updater.Candidate{
+		{IP: "172.16.5.10", Site: "SITE1"},
+		{IP: "172.16.9.20", Site: "SITE2"},
+	}
+	r := c.Check(context.Background(), eps, 8080, "tcp", "")
+	if len(r.LinkFailure) != 1 || r.LinkFailure[0] != "SITE2" {
+		t.Errorf("SITE2 should be flagged link failure on any subnet: %+v", r)
+	}
+	if len(r.Untagged) != 0 {
+		t.Errorf("no untagged candidates expected: %v", r.Untagged)
+	}
+	if len(r.Healthy) != 2 {
+		t.Errorf("both IPs stay published during link failure: %+v", r)
+	}
+}
+
 func TestHTTPSProbeAcceptAnyStatus(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed) // e.g. HEAD on reportHAStatus

@@ -98,18 +98,6 @@ func TestParseSharedConfigRejectsBad(t *testing.T) {
 	}
 }
 
-func TestSiteOf(t *testing.T) {
-	for ip, want := range map[string]string{
-		"192.168.1.88":  "A",
-		"192.168.21.88": "B",
-		"10.0.0.1":      "",
-	} {
-		if got := SiteOf(ip); got != want {
-			t.Errorf("SiteOf(%s)=%q want %q", ip, got, want)
-		}
-	}
-}
-
 func TestNormalizeAndEqual(t *testing.T) {
 	a := normalize([]string{"192.168.21.99", "192.168.1.88", "192.168.21.99", ""})
 	b := normalize([]string{"192.168.1.88", "192.168.21.99"})

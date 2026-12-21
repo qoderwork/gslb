@@ -46,7 +46,9 @@ type SharedConfig struct {
 //	ttl=30 interval=2 fail=3 ok=2 probe=https:/nginxHealth:1443
 //
 // Unknown keys are ignored (forward compatible). Site tags default to an
-// empty string and are inferred from the IP network when used.
+// empty string when a backends token omits @SITE; untagged candidates are
+// never guessed from their IP network (labs and customer sites differ), so
+// they get no cross-site link-failure protection and each node logs a warning.
 func ParseSharedConfig(stringsIn []string) (*SharedConfig, error) {
 	cfg := &SharedConfig{
 		RecordTTL: 30,
@@ -195,19 +197,4 @@ func parseProbe(val string) (mode, path string, port int, err error) {
 		return "", "", 0, fmt.Errorf("invalid probe port in %q", val)
 	}
 	return mode, path, port, nil
-}
-
-// SiteOf infers a site tag from an IP when the config did not provide one.
-// 192.168.1.x -> A, 192.168.21.x -> B, otherwise empty.
-func SiteOf(ip string) string {
-	parts := strings.Split(ip, ".")
-	if len(parts) >= 3 && parts[0] == "192" && parts[1] == "168" {
-		switch parts[2] {
-		case "1":
-			return "A"
-		case "21":
-			return "B"
-		}
-	}
-	return ""
 }
