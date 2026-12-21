@@ -180,7 +180,7 @@ _config.nms.ha.com  TXT  "backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@
 
 每个候选带站点标记（`@A` / `@B`），供就近性分组和「链路 down 误判」判定使用；未标注时按 IP 网段自动推断（`192.168.1.x` → A，`192.168.21.x` → B）。
 
-- 改配置 = 一次 nsupdate，`gslb set-config` 子命令完成，不用登录三台机器。该命令写入 `managed=1`：标记后 `backends=` 归运维所有，运行中的节点**不会**把自己重新加回，摘节点直接改列表即可；空 zone 首次启动时节点才自注册，自注册不写 `managed=1`。
+- 改配置 = 一次 nsupdate，`gslb set-config` 子命令完成，不用登录三台机器。该命令写入 `managed=1`：标记后 `backends=` 的 IP 列表归运维所有，运行中的节点**不会**把自己重新加回，摘节点直接改列表即可；但节点改本地 `site` 后会自动把自己那条的 `@site` 同步到 TXT（只改自己 token、不增删 IP，`event=site_synced`）。空 zone 首次启动时节点才自注册，自注册不写 `managed=1`。
 - 每轮 `dig @10.0.0.72 +norecurse +short _config.nms.ha.com TXT` 读取，下一轮自动生效
 
 ### 5.2 健康检查

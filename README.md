@@ -151,8 +151,10 @@ gslb config-show                  # current shared config + A set
 gslb status [--json]              # on-call view: owner / lease left / A set / backends / _health
 gslb set-config --backends '192.168.1.88@A,192.168.21.88@B,192.168.21.99@B' \
                   --ttl 30 --interval 2 --fail 3 --ok 2 --probe https:/nginxHealth:1443
-# Writes managed=1: backends become operator-owned. Running nodes will not
-# re-add themselves, so removing a node is just a list edit (no service stop).
+# Writes managed=1: the backends IP list becomes operator-owned. Running nodes
+# will not re-add themselves, so removing a node is just a list edit (no service
+# stop). A node still syncs its own @site to the TXT after changing local site
+# (event=site_synced; never adds/removes IPs), so no set-config rerun is needed.
 gslb once --json                  # one decision cycle; emits structured JSON result
 gslb health-purge [--all] [--max-age 1h]
                                   # purge stale (default older than 1h) or all _health RRs

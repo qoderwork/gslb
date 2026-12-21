@@ -360,10 +360,95 @@ func (a *Agent) readSharedConfig(ctx context.Context) (*updater.SharedConfig, er
 	if perr != nil {
 		return nil, fmt.Errorf("agent: parse shared config: %w", perr)
 	}
+	// D: when backends are operator-owned (managed=1) a node may still sync
+	// its own entry's @site to the local site. It never adds/removes IPs.
+	if a.syncOwnSite(ctx, raw, shared) {
+		if txt, err := a.dns.QueryTXT(ctx, a.cfg.DNS.ConfigTxt); err == nil {
+			if s2, perr2 := updater.ParseSharedConfig(txt.Strings); perr2 == nil {
+				shared = s2
+			}
+		}
+	}
 	// Tuning keys are optional in the TXT: apply only the ones actually
 	// published, otherwise keep (or restore) the local YAML fallback.
 	a.applySharedTuning(shared)
 	return shared, nil
+}
+
+// syncOwnSite updates the @site of this node's own backends entry when it
+// differs from the local YAML site, without touching any other entry or the
+// IP set. Only used while backends are operator-managed (managed=1); in the
+// self-registration phase the entry is rewritten anyway. Returns true when a
+// write was applied.
+func (a *Agent) syncOwnSite(ctx context.Context, raw []string, shared *updater.SharedConfig) bool {
+	if shared == nil || !hasConfigToken(raw, "managed=") || a.cfg.Site == "" {
+		return false
+	}
+	wantSite, found := "", false
+	for _, c := range shared.Backends {
+		if c.IP == a.cfg.NodeIP {
+			wantSite, found = c.Site, true
+			break
+		}
+	}
+	if !found {
+		// The node was removed from the operator list; do not re-add it.
+		return false
+	}
+	// Shared parsing upper-cases site tags; compare case-insensitively.
+	if strings.EqualFold(wantSite, a.cfg.Site) {
+		return false
+	}
+	// Find the one record holding our IP and rewrite only our token inside
+	// it: the first whitespace field is the backends= list, later fields
+	// (ttl=..., managed=1) stay as written. Peer tokens are untouched.
+	oldRec, newRec, changed := "", "", false
+	for _, s := range raw {
+		fields := strings.Fields(s)
+		if len(fields) == 0 {
+			continue
+		}
+		list, ok := strings.CutPrefix(fields[0], "backends=")
+		if !ok {
+			continue
+		}
+		tokens := strings.Split(list, ",")
+		tokenChanged := false
+		for j, t := range tokens {
+			jt := strings.TrimSpace(t)
+			ip, _, hasAt := strings.Cut(jt, "@")
+			if (hasAt && ip == a.cfg.NodeIP) || (!hasAt && jt == a.cfg.NodeIP) {
+				tokens[j] = a.cfg.NodeIP + "@" + a.cfg.Site
+				tokenChanged = true
+			}
+		}
+		if !tokenChanged {
+			continue
+		}
+		fields[0] = "backends=" + strings.Join(tokens, ",")
+		oldRec = s
+		newRec = strings.Join(fields, " ")
+		changed = true
+		break
+	}
+	if !changed {
+		return false
+	}
+	// Replace only that record: exact-RDATA delete (ClassNONE) of the old
+	// record + ADD the new one, so peer records and unrelated TXT are safe.
+	up := dnscli.Update{
+		Zone:      a.cfg.DNS.Zone,
+		DeleteRRs: []string{fmt.Sprintf(`%s 300 IN TXT "%s"`, a.cfg.DNS.ConfigTxt, oldRec)},
+		Adds:      []string{fmt.Sprintf(`%s 300 IN TXT "%s"`, a.cfg.DNS.ConfigTxt, newRec)},
+	}
+	if err := a.dns.Apply(ctx, up); err != nil {
+		a.log.Warn("agent: sync own site in shared config TXT failed", "err", err)
+		return false
+	}
+	a.log.Info("agent: synced own site in shared config TXT",
+		"event", "site_synced", "node_ip", a.cfg.NodeIP, "site", a.cfg.Site,
+		"old_site", wantSite)
+	return true
 }
 
 // applySharedTuning merges the optional TXT tuning keys onto the local

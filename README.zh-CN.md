@@ -135,8 +135,9 @@ gslb config-show                  # 查看当前共享配置 + A 集合
 gslb status [--json]              # 值班视图：owner / 租约剩余 / A 集合 / backends / _health
 gslb set-config --backends '192.168.1.88@A,192.168.21.88@B,192.168.21.99@B' \
                   --ttl 30 --interval 2 --fail 3 --ok 2 --probe https:/nginxHealth:1443
-# 写入 managed=1：此后 backends 归运维所有，运行中的节点不会把自己加回来。
+# 写入 managed=1：此后 backends 的 IP 列表归运维所有，运行中的节点不会把自己加回来。
 # 摘节点直接改 --backends 列表即可，无需先停服务。
+# 节点改本地 site 后会自动把自己那条的 @site 同步到 TXT（不增删 IP），无需重跑 set-config。
 gslb once --json                  # 跑一个决策周期，输出结构化 JSON 结果
 gslb health-purge [--all] [--max-age 1h]
                                   # 清理超期（默认 >1h）或全部 _health 记录
@@ -179,7 +180,7 @@ gzip）；需要同时输出到 stderr/journald 时设 `log.console: true`。
   跨站点集群的 quorum 陷阱见 docs/design.md §4.3–4.4。
 - **DNS 库**：`codeberg.org/miekg/dns` v2（已验证 UPDATE + TSIG + prerequisite
   CAS）。与 v1 的 API 差异见 docs/design.md §5.7。
-- **共享配置热生效**：`fail`/`ok`/`interval` 每轮从 TXT 读取，但**只有 TXT 中实际存在的键才覆盖本地 YAML**；缺省键继续沿用本地值（解析器内置的 3/2/2s 只是缺记录时合成的默认值，不会强制覆盖）。`probe=` 也是同样口径：TXT 有 `probe=` 时按共享的 mode/path/port 三元组生效（https 的 path 不再被忽略），缺省时回退本地 `probe.mode/http_path/port`。`set-config` 写 `managed=1` 后 backends 归运维所有，摘节点不会被自注册推翻。`interval` 同时决定租约续约检查节奏，共享 interval 与本地 `probe.interval` 的安全上限均为 `(lease.ttl - 单轮超时 CycleTimeout)/2`（默认 `(30s-13s)/2=8s`）；`set-config` 超限拒绝写入，`Config.Validate` 启动时校验该组合，绕过命令直接改 TXT 时 Agent 会钳制，且每个不同的超限值只告警一次。各节点 `lease.ttl` 不一致时，以集群中**最小的 lease.ttl** 为准；故障判定时间约为 `fail × interval`。
+- **共享配置热生效**：`fail`/`ok`/`interval` 每轮从 TXT 读取，但**只有 TXT 中实际存在的键才覆盖本地 YAML**；缺省键继续沿用本地值（解析器内置的 3/2/2s 只是缺记录时合成的默认值，不会强制覆盖）。`probe=` 也是同样口径：TXT 有 `probe=` 时按共享的 mode/path/port 三元组生效（https 的 path 不再被忽略），缺省时回退本地 `probe.mode/http_path/port`。`set-config` 写 `managed=1` 后 backends 的 IP 列表归运维所有，摘节点不会被自注册推翻；但节点改本地 `site` 后仍会把自己那条的 `@site` 同步到 TXT（只改自己 token、不增删 IP，`event=site_synced`），无需重跑 `set-config`。`interval` 同时决定租约续约检查节奏，共享 interval 与本地 `probe.interval` 的安全上限均为 `(lease.ttl - 单轮超时 CycleTimeout)/2`（默认 `(30s-13s)/2=8s`）；`set-config` 超限拒绝写入，`Config.Validate` 启动时校验该组合，绕过命令直接改 TXT 时 Agent 会钳制，且每个不同的超限值只告警一次。各节点 `lease.ttl` 不一致时，以集群中**最小的 lease.ttl** 为准；故障判定时间约为 `fail × interval`。
 - **防脑裂**：两道锁——租约抢占 CAS（§5.3）+ 每次写 A 的租约 prerequisite
   （§5.4）。`TestStaleLeaderCannotOverwrite` 证明老 leader 无法覆盖继任者写入的记录。
 - **崩溃恢复**：`Restart=always` + `RestartSec=5s`；`watchdog.seconds` 默认 15s（单轮 `CycleTimeout=13s`），心跳在每个有界步骤后发。租约 TTL 30s，硬崩溃后备节点最多 30s 接管，期间 A 记录保持最后健康集合。

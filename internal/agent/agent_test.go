@@ -964,3 +964,44 @@ func TestLeaderGCDeletesOnlyStalePeers(t *testing.T) {
 		t.Error("lastHealthGC not stamped after GC scan")
 	}
 }
+
+// D: with managed=1 a node syncs only its own @site to the local YAML site
+// without adding/removing IPs or touching peer entries.
+func TestSyncOwnSiteWhenManaged(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.",
+		"backends=192.168.1.88@A,192.168.21.88@B,192.168.21.99@B ttl=30 interval=2 fail=3 ok=2 probe=https:/nginxHealth:1443 managed=1")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(srv.Addr)
+	cfg.NodeIP = "192.168.1.88"
+	cfg.Site = "local"
+	a := NewWithClient(cfg, cli, quietLog())
+	if _, err := a.readSharedConfig(context.Background()); err != nil {
+		t.Fatalf("readSharedConfig: %v", err)
+	}
+	txt, err := cli.QueryTXT(context.Background(), "_config.nms.ha.com.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(txt.Strings, " ")
+	if !strings.Contains(joined, "192.168.1.88@LOCAL") && !strings.Contains(joined, "192.168.1.88@local") {
+		t.Errorf("own site not synced: %q", joined)
+	}
+	if !strings.Contains(joined, "192.168.21.88@B") || !strings.Contains(joined, "192.168.21.99@B") {
+		t.Errorf("peer entries must be untouched: %q", joined)
+	}
+	if strings.Count(joined, "backends=") != 1 {
+		t.Errorf("backends record count changed: %q", joined)
+	}
+	// Second call must be a no-op (no rewrite).
+	before := srv.UpdateCount()
+	if _, err := a.readSharedConfig(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := srv.UpdateCount() - before; got != 0 {
+		t.Errorf("second sync applied %d updates, want 0", got)
+	}
+}
