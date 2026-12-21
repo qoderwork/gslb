@@ -49,26 +49,34 @@ $TTL 60
     IN NS   ns.realbind.test.
 ns  IN A    192.0.2.1
 ZEOF
+chmod -R 0777 "${work}/zones"
 
+# Publish 53/tcp + 53/udp on two random loopback ports; read them back with
+# `docker port`. (No fixed port => no clash with any host resolver.)
 docker run -d --name "${CONTAINER}" \
+    -p 127.0.0.1::53/tcp -p 127.0.0.1::53/udp \
     -v "${work}/config:/etc/bind:ro" \
     -v "${work}/zones:/var/lib/bind" \
     ubuntu/bind9:latest >/dev/null
 
-# Wait until the named process is up inside the container (the image may not
-# ship dig; check the listening socket instead).
+# Wait until BIND inside the container answers a SOA query over TCP (the
+# ubuntu/bind9 image ships `dig`; fall back to a port check if it does not).
 for _ in $(seq 1 30); do
-    if docker exec "${CONTAINER}" sh -c 'ss -lnt 2>/dev/null | grep -q ":53 " || netstat -lnt 2>/dev/null | grep -q ":53 "'; then
+    if docker exec "${CONTAINER}" sh -c 'command -v dig >/dev/null && dig @127.0.0.1 realbind.test SOA +short >/dev/null 2>&1'; then
+        break
+    fi
+    if docker exec "${CONTAINER}" sh -c 'command -v ss >/dev/null && ss -lnt 2>/dev/null | grep -q ":53 "' 2>/dev/null; then
         break
     fi
     sleep 1
 done
-port=$(docker port "${CONTAINER}" 53/tcp | head -1 | sed 's/.*://')
+port=$(docker port "${CONTAINER}" 53/tcp 2>/dev/null | head -1 | sed 's/.*://')
 if [ -z "${port}" ]; then
     echo "bind9 container did not expose 53/tcp" >&2
     docker logs "${CONTAINER}" >&2 || true
     exit 1
 fi
+echo "bind9 listening on 127.0.0.1:${port}"
 
 cat > "${work}/key.key" <<KEYEOF
 key "${KEY_NAME}" {

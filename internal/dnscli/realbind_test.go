@@ -42,6 +42,10 @@ func TestRealBindUpdate(t *testing.T) {
 	}
 	ctx := context.Background()
 
+	// 0. Clean slate: a previous run (or retry) may have left records behind.
+	// Exact-RDATA delete of anything we created is best-effort.
+	_ = c.Apply(ctx, Update{Zone: zone, Deletes: []string{svc + " A", owner + " TXT", cfgTxt + " TXT"}})
+
 	// 1. Bootstrap-style add: prerequisite "config TXT does not exist" must
 	// be encoded as ClassNONE + empty rdata (RFC 2136 §2.4.5); real BIND
 	// answers NXRRSET/YXRRSET instead of FORMERR when this is wrong.
