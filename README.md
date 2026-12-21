@@ -129,10 +129,17 @@ command share this single setting.
 ## Install on each VM
 
 ```bash
-sudo ./gslb install --config ./gslb.yaml --source-dir ./dist --create-user
+# --source-dir must be the directory containing a binary named `gslb`:
+# `make build` writes bin/gslb; if you use scripts/package.sh output
+# (dist/gslb-<ver>/bin/gslb-linux-amd64), copy/rename it into such a dir first.
+sudo ./gslb install --config ./gslb.yaml --source-dir ./bin --create-user
 sudo systemctl status gslb
 journalctl -u gslb -f
 ```
+
+For a full from-scratch walkthrough (prerequisites, DNS zone setup, key
+distribution, per-node install, acceptance checks, failover drill), see
+`docs/DEPLOY.md`.
 
 The daemon runs as `gslb` via systemd (not in the NMS compose stack), so an
 NMS container restart cannot stop DNS failover. `install` keeps an existing

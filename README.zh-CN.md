@@ -114,10 +114,15 @@ key 文件。
 ## 每台 VM 安装
 
 ```bash
-sudo ./gslb install --config ./gslb.yaml --source-dir ./dist --create-user
+# --source-dir 需指向含名为 gslb 的二进制的目录：make build 产物在 bin/；
+# 若用 scripts/package.sh 的 dist/gslb-<ver>/bin/gslb-linux-amd64，先重命名到该目录。
+sudo ./gslb install --config ./gslb.yaml --source-dir ./bin --create-user
 sudo systemctl status gslb
 journalctl -u gslb -f
 ```
+
+全新环境从零到一的完整步骤（前置条件、DNS 侧建 zone、key 分发、逐台安装、验收、
+故障切换演练）见 `docs/DEPLOY.md`。
 
 守护进程以 `gslb` 用户由 systemd 运行（不在 NMS compose 栈内），因此 NMS
 容器重启不会停掉 DNS 故障切换。`install` 会保留已有的 `/etc/gslb/gslb.yaml`
