@@ -142,6 +142,17 @@ any failure.
 Set `site` / `node_ip` in `gslb.yaml` per node (A: `192.168.1.88`,
 B: `192.168.21.88`, `192.168.21.99`).
 
+## Release and upgrade
+
+```bash
+VERSION=v1.0.0 scripts/package.sh    # writes dist/gslb-v1.0.0/ (bin/ + SHA256SUMS + upgrade doc)
+```
+
+The release contains `bin/gslb-linux-amd64`, `bin/gslb-linux-arm64`, `SHA256SUMS` and
+`gslb-<version>-upgrade.md` (per-node upgrade/rollback steps). Verify with `sha256sum -c SHA256SUMS`,
+then: stop, back up `/usr/local/bin/gslb`, install the new binary, `validate-config`, start; rollback is
+restoring the backup.
+
 ## Operations
 
 ```bash
@@ -160,6 +171,21 @@ gslb health-purge [--all] [--max-age 1h]
                                   # purge stale (default older than 1h) or all _health RRs
 gslb uninstall [--purge]
 ```
+
+### Observability (optional)
+
+- **Prometheus metrics**: set `metrics.listen: "127.0.0.1:9298"` in the local YAML (empty = disabled).
+  The process serves Prometheus text format at `GET /metrics` (stdlib only, no new dependency):
+  `gslb_is_owner`, `gslb_lease_remaining_seconds`, `gslb_healthy_backends`, `gslb_down_backends`,
+  `gslb_link_failure_sites`, `gslb_backends_configured`, `gslb_target_a_size`,
+  `gslb_last_success_cycle_timestamp_seconds`, `gslb_process_start_timestamp_seconds`,
+  `gslb_cycles_total`, `gslb_cycles_failed_total`, `gslb_events_total{event="..."}`. It binds
+  loopback by default so a local Prometheus (or firewall rules) controls access.
+- **Alert webhook**: set `alert.url: "https://..."` to POST critical events as JSON
+  (`event`/`node`/`message`/`time`/`attrs`). Default allow-list: `leader_lost`, `all_down`,
+  `all_down_delete`, `readback_mismatch`, `cycle_failing`, `probe_blind`, `link_failure`,
+  `health_read_error` (override with `alert.events`). Delivery is best-effort (3s timeout, no retry);
+  failures log a Warn with `event=alert_failed` and never block the control loop.
 
 `gslb once --json` emits one structured result for the round: `leader`,
 `action` (`applied` / `unchanged` / `kept` / `skipped` / `failed`), `changed`,

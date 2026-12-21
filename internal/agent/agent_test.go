@@ -3,18 +3,23 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"codeberg.org/miekg/dns"
 
+	"gslb/internal/alert"
 	"gslb/internal/config"
 	"gslb/internal/dnscli"
 	"gslb/internal/dnscli/dnsctest"
@@ -1003,5 +1008,85 @@ func TestSyncOwnSiteWhenManaged(t *testing.T) {
 	}
 	if got := srv.UpdateCount() - before; got != 0 {
 		t.Errorf("second sync applied %d updates, want 0", got)
+	}
+}
+
+// TestMetricsObservedAfterCycle: one Cycle pushes gauges (owner/healthy/down/
+// backends/target) and events into the collector exposed on /metrics.
+func TestMetricsObservedAfterCycle(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A,192.168.21.88@B ttl=30")
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Shared fail=1 so the down backend is reflected after one round
+	// (SetFailThreshold from a shared TXT would override a local value).
+	// Both backends in the SAME site (A) so the link-failure guard cannot
+	// keep the failed one published: healthy=1, down=1.
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A,192.168.1.99@A ttl=30 interval=2 fail=1 ok=1 probe=https:/nginxHealth:1443")
+	a := NewWithClient(testConfig(srv.Addr), cli, quietLog())
+	a.probe.SetCheckFn(func(_ context.Context, ip string, _ int, _ string, _ string) (bool, error) {
+		return ip == "192.168.1.88", nil
+	})
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	a.Metrics().Handler().ServeHTTP(rec, req)
+	body := rec.Body.String()
+	for _, want := range []string{
+		"gslb_is_owner 1",
+		"gslb_healthy_backends 1",
+		"gslb_down_backends 1",
+		"gslb_backends_configured 2",
+		`gslb_cycles_total 1`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("metrics missing %q://n%s", want, body)
+		}
+	}
+}
+
+// TestAlertWebhookReceivesCriticalEvent: a critical event emitted during a
+// Cycle is POSTed to the configured alert webhook.
+func TestAlertWebhookReceivesCriticalEvent(t *testing.T) {
+	var got atomic.Int32
+	var event string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Add(1)
+		var p struct {
+			Event string `json:"event"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		event = p.Event
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	// A cycle that fails produces no events; force a critical one by making
+	// this node owner then removing the lease from under it (leader_lost).
+	dnsSrv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	dnsSrv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
+	cli, err := dnscli.NewWithSecret(dnsSrv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(dnsSrv.Addr)
+	cfg.Alert.URL = srv.URL
+	a := NewWithClient(cfg, cli, quietLog())
+	a.notifier = alert.New(cfg.Alert.URL, cfg.Alert.Events, cfg.Alert.Timeout, quietLog())
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) { return true, nil })
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Another node takes over -> leader_lost is a critical event.
+	dnsSrv.SeedTXT("_owner.nms.ha.com.", "192.168.21.99 9999999999 9")
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got.Load() == 0 || event != "leader_lost" {
+		t.Errorf("webhook calls=%d event=%q, want leader_lost", got.Load(), event)
 	}
 }

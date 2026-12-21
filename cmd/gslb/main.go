@@ -10,7 +10,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
@@ -55,6 +57,8 @@ func main() {
 		err = cmdStatus(args)
 	case "health-purge":
 		err = cmdHealthPurge(args)
+	case "metrics":
+		err = cmdMetrics(args)
 	case "set-config":
 		err = cmdSetConfig(args)
 	case "install":
@@ -89,6 +93,7 @@ Usage:
   gslb check          [--config PATH]              Verify DNS/key/config
   gslb config-show    [--config PATH]              Show shared TXT config + A set
   gslb status         [--config PATH] [--json]     Show owner, lease, A set, backends
+  gslb metrics        [--config PATH]               Print the Prometheus metrics once
   gslb health-purge   [--config PATH] [--all] [--max-age D]
                                                    Purge stale _health records (default age 1h)
   gslb set-config     [--config PATH] --backends IP@SITE,... [--ttl N] [...]
@@ -154,6 +159,19 @@ func cmdRun(args []string) error {
 	}
 	a.WatchConfig(*path)
 
+	// Optional Prometheus /metrics endpoint (metrics.listen). Loopback by
+	// convention; disabled when empty. A bind failure is fatal: an operator
+	// who configured metrics should hear about it loudly.
+	var stopMetrics func()
+	if cfg.Metrics.Listen != "" {
+		stopMetrics, err = a.Metrics().Serve(cfg.Metrics.Listen)
+		if err != nil {
+			return fmt.Errorf("metrics listen %s: %w", cfg.Metrics.Listen, err)
+		}
+		defer stopMetrics()
+		log.Info("metrics: listening", "addr", cfg.Metrics.Listen, "path", "/metrics")
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -218,6 +236,46 @@ func cmdOnce(args []string) error {
 	}
 	if !*asJSON {
 		fmt.Println("cycle completed")
+	}
+	return nil
+}
+
+// cmdMetrics prints the running daemon's Prometheus metrics by fetching its
+// /metrics endpoint (metrics.listen). The CLI process has no metrics of its
+// own, so this is the only meaningful way to inspect them from a shell.
+func cmdMetrics(args []string) error {
+	fs, path := newFlags("metrics")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := load(*path)
+	if err != nil {
+		return err
+	}
+	// The metrics live in the running daemon's memory, not in this CLI
+	// process: fetch them from the daemon's /metrics endpoint instead of
+	// printing a fresh zeroed collector.
+	url := os.Getenv("GSLB_METRICS_URL")
+	if url == "" {
+		addr := cfg.Metrics.Listen
+		if addr == "" {
+			return fmt.Errorf("metrics.listen is empty in %s: enable it and restart gslb, then query the daemon's /metrics endpoint", *path)
+		}
+		url = "http://" + addr + "/metrics"
+	}
+	cli := &http.Client{Timeout: 3 * time.Second}
+	// url comes from the local config (metrics.listen) or GSLB_METRICS_URL,
+	// never from network input, so the SSRF taint rule does not apply here.
+	resp, err := cli.Get(url) //nolint:gosec // G704: local loopback metrics endpoint
+	if err != nil {
+		return fmt.Errorf("query %s: %w", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("query %s: HTTP %d", url, resp.StatusCode)
+	}
+	if _, err := io.Copy(os.Stdout, resp.Body); err != nil {
+		return err
 	}
 	return nil
 }

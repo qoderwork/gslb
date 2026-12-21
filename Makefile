@@ -63,6 +63,11 @@ test-race:
 	@echo "== go test -race =="
 	$(RACE_ENV) $(GO) test -race $(PKG) -count=1 -timeout 240s
 
+## bind-integration: real BIND9 TSIG/RFC2136 integration test (needs Docker)
+bind-integration:
+	@echo "== real BIND integration =="
+	bash scripts/realbind-ci.sh
+
 ## vuln: call-chain-aware vulnerability scan
 vuln:
 	@echo "== govulncheck $(GOVULNCHECK_VERSION) =="

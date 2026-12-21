@@ -32,6 +32,31 @@ type Config struct {
 	Site     string         `yaml:"site"`
 	NodeIP   string         `yaml:"node_ip"`
 	Watchdog WatchdogConfig `yaml:"watchdog"`
+	// Metrics, when Listen is non-empty (e.g. "127.0.0.1:9298"), serves
+	// Prometheus text metrics at GET /metrics. Empty disables the listener.
+	Metrics MetricsConfig `yaml:"metrics"`
+	// Alert optionally POSTs critical events as JSON to a webhook URL.
+	Alert AlertConfig `yaml:"alert"`
+}
+
+// MetricsConfig controls the optional Prometheus /metrics endpoint.
+type MetricsConfig struct {
+	// Listen is the bind address, e.g. "127.0.0.1:9298"; empty = disabled.
+	// It is deliberately not 0.0.0.0 by default: bind to loopback and let a
+	// local Prometheus scrape (or firewall rules) control access.
+	Listen string `yaml:"listen"`
+}
+
+// AlertConfig controls the optional outbound webhook for critical events.
+type AlertConfig struct {
+	// URL receives POST {"event":..., ...} JSON for critical events.
+	// Empty = disabled. Only http/https URLs are accepted.
+	URL     string        `yaml:"url"`
+	Timeout time.Duration `yaml:"timeout"` // per POST; 0 = 3s
+	// Events is the allow-list of event names to send; empty = built-in
+	// critical set (leader_lost, all_down, all_down_delete, readback_mismatch,
+	// cycle_failing, probe_blind, link_failure, health_read_error).
+	Events []string `yaml:"events"`
 }
 
 // LogConfig controls the rotating file log sink (lumberjack), mirroring ismad.
@@ -507,6 +532,19 @@ func (c *Config) Validate() error {
 
 	if c.Watchdog.Seconds < 0 || (c.Watchdog.Seconds > 0 && c.Watchdog.Seconds < 3) {
 		add("watchdog.seconds must be 0 (auto) or >= 3, got %d", c.Watchdog.Seconds)
+	}
+	if c.Metrics.Listen != "" {
+		if _, _, err := net.SplitHostPort(c.Metrics.Listen); err != nil {
+			add("metrics.listen must be host:port or empty, got %q", c.Metrics.Listen)
+		}
+	}
+	if c.Alert.URL != "" {
+		if !strings.HasPrefix(c.Alert.URL, "http://") && !strings.HasPrefix(c.Alert.URL, "https://") {
+			add("alert.url must start with http:// or https://, got %q", c.Alert.URL)
+		}
+	}
+	if c.Alert.Timeout < 0 {
+		add("alert.timeout must be >= 0, got %s", c.Alert.Timeout)
 	}
 
 	if c.Site == "" {

@@ -15,9 +15,11 @@ import (
 	"sync"
 	"time"
 
+	"gslb/internal/alert"
 	"gslb/internal/config"
 	"gslb/internal/dnscli"
 	"gslb/internal/lease"
+	"gslb/internal/metrics"
 	"gslb/internal/probe"
 	"gslb/internal/updater"
 )
@@ -71,6 +73,12 @@ type Agent struct {
 
 	// lastHealthGC throttles leader-side deletion of stale peer _health RRs.
 	lastHealthGC time.Time
+
+	// metrics collects per-cycle gauges/counters exposed on /metrics.
+	metrics *metrics.Collector
+
+	// notifier POSTs critical events to a webhook (nil when disabled).
+	notifier *alert.Notifier
 }
 
 // CycleResult is the structured outcome of one Cycle, consumed by
@@ -102,6 +110,9 @@ type CycleEvent struct {
 // LastCycleResult returns the structured result of the most recent Cycle, or
 // nil before the first one. Safe for the single agent loop / one-shot caller.
 func (a *Agent) LastCycleResult() *CycleResult { return a.lastCycle }
+
+// Metrics returns the collector served on /metrics (never nil).
+func (a *Agent) Metrics() *metrics.Collector { return a.metrics }
 
 // cycleEventSink is the per-Cycle swap point for captured events. The slog
 // handler stays installed for the Agent's lifetime; only the sink pointer is
@@ -285,6 +296,8 @@ func New(cfg *config.Config, log *slog.Logger) (*Agent, error) {
 		log:             log,
 		currentInterval: cfg.Probe.Interval,
 		cycleEvents:     eventSink,
+		metrics:         metrics.New(),
+		notifier:        alert.New(cfg.Alert.URL, cfg.Alert.Events, cfg.Alert.Timeout, log),
 	}, nil
 }
 
@@ -299,7 +312,8 @@ func NewWithClient(cfg *config.Config, dnsClient *dnscli.Client, log *slog.Logge
 	up := updater.New(dnsClient, cfg.DNS.Zone, cfg.DNS.ServiceName, cfg.DNS.OwnerTxt,
 		cfg.DNS.RecordTTL, log)
 	return &Agent{cfg: cfg, dns: dnsClient, probe: chk, lease: leaseMgr, updater: up,
-		log: log, currentInterval: cfg.Probe.Interval, cycleEvents: eventSink}
+		log: log, currentInterval: cfg.Probe.Interval, cycleEvents: eventSink,
+		metrics: metrics.New()}
 }
 
 // WatchConfig enables the "changed on disk, restart required" warning. It is
@@ -852,6 +866,11 @@ func (a *Agent) Cycle(ctx context.Context, heartbeat ...func()) (retErr error) {
 	if a.cycleEvents != nil {
 		eventPtr = a.cycleEvents.begin()
 	}
+	// Snapshot values for the metrics collector (set as the cycle progresses).
+	var (
+		sampleHealthy, sampleDown, sampleLinkFail, sampleBackends int
+		sampleLease                                               time.Duration
+	)
 	defer func() {
 		result.FinishedAt = time.Now()
 		if retErr != nil {
@@ -865,6 +884,38 @@ func (a *Agent) Cycle(ctx context.Context, heartbeat ...func()) (retErr error) {
 			a.cycleEvents.end()
 		}
 		a.lastCycle = result
+		if a.notifier != nil {
+			for _, e := range result.Events {
+				a.notifier.Notify(ctx, alert.Payload{
+					Event:   e.Event,
+					Node:    a.cfg.NodeIP,
+					Message: e.Message,
+					Time:    e.Time,
+					Attrs:   e.Attrs,
+				})
+			}
+		}
+		if a.metrics != nil {
+			evs := make([]string, 0, len(result.Events))
+			seen := make(map[string]bool, len(result.Events))
+			for _, e := range result.Events {
+				if e.Event != "" && !seen[e.Event] {
+					seen[e.Event] = true
+					evs = append(evs, e.Event)
+				}
+			}
+			a.metrics.Observe(metrics.CycleSample{
+				Owner:          result.Leader,
+				LeaseRemaining: sampleLease,
+				Healthy:        sampleHealthy,
+				Down:           sampleDown,
+				LinkFail:       sampleLinkFail,
+				Backends:       sampleBackends,
+				TargetSet:      len(result.Target),
+				Success:        retErr == nil,
+				Events:         evs,
+			})
+		}
 	}()
 
 	ping := func() {
@@ -890,6 +941,8 @@ func (a *Agent) Cycle(ctx context.Context, heartbeat ...func()) (retErr error) {
 
 	// 2. Probe all candidates concurrently (hysteresis + link-failure guard).
 	pr := a.probe.CheckWithConfig(ctx, shared, a.cfg.Probe.Mode, a.cfg.Probe.HTTPPath, a.cfg.Probe.Port)
+	sampleHealthy, sampleDown, sampleLinkFail = len(pr.Healthy), len(pr.Down), len(pr.LinkFailure)
+	sampleBackends = len(shared.Backends)
 	a.log.Debug("agent: probe result",
 		"healthy", pr.Healthy, "down", pr.Down, "linkFailure", pr.LinkFailure)
 	a.logLinkFailure(pr)
@@ -914,6 +967,12 @@ func (a *Agent) Cycle(ctx context.Context, heartbeat ...func()) (retErr error) {
 		return nil
 	}
 	result.Leader = true
+	if st.Lease != nil {
+		sampleLease = time.Until(time.Unix(st.Lease.Expiry, 0))
+		if sampleLease < 0 {
+			sampleLease = 0
+		}
+	}
 	if !a.wasOwner {
 		a.wasOwner = true
 		a.log.Info("agent: leader acquired", "event", "leader_acquired",

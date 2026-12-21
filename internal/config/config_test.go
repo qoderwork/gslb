@@ -335,3 +335,21 @@ func TestDNSTimeoutMustFitCycleBudget(t *testing.T) {
 		t.Fatalf("5s timeout should be rejected against 13s cycle budget, got %v", err)
 	}
 }
+
+func TestMetricsAndAlertValidation(t *testing.T) {
+	cfg := Default()
+	cfg.Site = "A"
+	cfg.NodeIP = "192.168.1.88"
+	cfg.Metrics.Listen = "127.0.0.1:9298"
+	cfg.Alert.URL = "https://hooks.example.com/gslb"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid metrics/alert config rejected: %v", err)
+	}
+	cfg.Metrics.Listen = "not-an-addr"
+	cfg.Alert.URL = "ftp://x"
+	if err := cfg.Validate(); err == nil ||
+		!strings.Contains(err.Error(), "metrics.listen") ||
+		!strings.Contains(err.Error(), "alert.url") {
+		t.Fatalf("bad metrics/alert config should be rejected, got %v", err)
+	}
+}

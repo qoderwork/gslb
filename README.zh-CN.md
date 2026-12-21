@@ -126,6 +126,16 @@ journalctl -u gslb -f
 在 `gslb.yaml` 中按节点设置 `site` / `node_ip`（A：`192.168.1.88`，
 B：`192.168.21.88`、`192.168.21.99`）。
 
+## 发布与升级
+
+```bash
+VERSION=v1.0.0 scripts/package.sh    # 输出 dist/gslb-v1.0.0/（bin/ + SHA256SUMS + 升级文档）
+```
+
+发布物包含 `bin/gslb-linux-amd64`、`bin/gslb-linux-arm64`、`SHA256SUMS` 和
+`gslb-<version>-upgrade.md`（单节点升级/回滚步骤）。升级前先 `sha256sum -c SHA256SUMS`，
+再停服 → 备份 `/usr/local/bin/gslb` → 替换 → `validate-config` → 启动；回滚即换回备份。
+
 ## 运维命令
 
 ```bash
@@ -143,6 +153,19 @@ gslb health-purge [--all] [--max-age 1h]
                                   # 清理超期（默认 >1h）或全部 _health 记录
 gslb uninstall [--purge]
 ```
+
+### 可观测性（可选）
+
+- **Prometheus 指标**：在本地 YAML 配置 `metrics.listen: "127.0.0.1:9298"`（空=关闭），进程启动后在
+  `GET /metrics` 暴露 Prometheus 文本格式（标准库实现，无新依赖）：`gslb_is_owner`、`gslb_lease_remaining_seconds`、
+  `gslb_healthy_backends`、`gslb_down_backends`、`gslb_link_failure_sites`、`gslb_backends_configured`、
+  `gslb_target_a_size`、`gslb_last_success_cycle_timestamp_seconds`、`gslb_process_start_timestamp_seconds`、
+  `gslb_cycles_total`、`gslb_cycles_failed_total`、`gslb_events_total{event="..."}`。默认只绑 loopback，由本机
+  Prometheus 抓取或防火墙控制访问。
+- **告警 webhook**：配置 `alert.url: "https://..."` 后，关键事件会以 JSON（`event`/`node`/`message`/`time`/`attrs`）
+  POST 到该地址；默认只发 `leader_lost`、`all_down`、`all_down_delete`、`readback_mismatch`、`cycle_failing`、
+  `probe_blind`、`link_failure`、`health_read_error`，可用 `alert.events` 覆盖。发送是尽力而为（3s 超时，不重试），
+  失败只记 `event=alert_failed` 的 Warn，不阻塞控制循环。
 
 `gslb once --json` 每轮输出一个结构化结果：`leader`、`action`
 （`applied` / `unchanged` / `kept` / `skipped` / `failed`）、`changed`、`target`、

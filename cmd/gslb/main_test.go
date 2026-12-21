@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,5 +146,57 @@ dns:
 	if err := cmdHealthPurge([]string{"--config", cfgPath, "--max-age", "0"}); err == nil ||
 		!strings.Contains(err.Error(), "--max-age") {
 		t.Errorf("zero --max-age must be rejected, got %v", err)
+	}
+}
+
+func TestMetricsCommand(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "gslb.yaml")
+	cfg := "site: A\nnode_ip: 192.168.1.88\ndns://n  zone: nms.ha.com.\nmetrics://n  listen: 127.0.0.1:1\n"
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Point the command at a stub /metrics server (no real listener needed).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metrics" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte("gslb_cycles_total 7\n"))
+	}))
+	defer srv.Close()
+	t.Setenv("GSLB_METRICS_URL", srv.URL+"/metrics")
+
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	runErr := cmdMetrics([]string{"--config", cfgPath})
+	_ = w.Close()
+	os.Stdout = old
+	out := make([]byte, 4096)
+	n, _ := r.Read(out)
+	_ = r.Close()
+	if runErr != nil {
+		t.Fatalf("cmdMetrics: %v", runErr)
+	}
+	if body := string(out[:n]); !strings.Contains(body, "gslb_cycles_total 7") {
+		t.Errorf("metrics output unexpected: %s", body)
+	}
+}
+
+func TestMetricsCommandRejectsEmptyListen(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "gslb.yaml")
+	cfg := "site: A\nnode_ip: 192.168.1.88\ndns://n  zone: nms.ha.com.\n"
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GSLB_METRICS_URL", "")
+	if err := cmdMetrics([]string{"--config", cfgPath}); err == nil ||
+		!strings.Contains(err.Error(), "metrics.listen") {
+		t.Fatalf("empty metrics.listen should error, got %v", err)
 	}
 }

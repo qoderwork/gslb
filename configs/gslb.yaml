@@ -95,3 +95,16 @@ watchdog:
   # Must exceed the worst-case cycle (several bounded DNS calls); with the
   # default 2s DNS timeout a cycle can take ~11s when packets are lost.
   seconds: 15
+
+# Optional Prometheus /metrics endpoint. Leave listen empty to disable.
+metrics:
+  listen: ""
+
+# Optional outbound webhook for critical events (empty url = disabled).
+# Built-in allow-list: leader_lost, all_down, all_down_delete,
+# readback_mismatch, cycle_failing, probe_blind, link_failure,
+# health_read_error.
+alert:
+  url: ""
+  timeout: 3s
+  events: []

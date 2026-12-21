@@ -73,6 +73,20 @@ jobs:
       - name: Test with race detector
         run: go test -race -timeout 10m ./...
 
+  bind-integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Real BIND9 integration (TSIG + RFC2136)
+        run: bash scripts/realbind-ci.sh
+
   lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
