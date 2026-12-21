@@ -303,3 +303,35 @@ func TestValidateDNSFailoverAndGC(t *testing.T) {
 		t.Errorf("zero health_gc_retention should be allowed (disabled), got %v", err)
 	}
 }
+
+func TestHealthTxtMustBeInsideZone(t *testing.T) {
+	cfg := Default()
+	cfg.DNS.Zone = "nms.ha.com."
+	cfg.Site = "A"
+	cfg.NodeIP = "192.168.1.88"
+	cfg.DNS.HealthTxt = "_health.other.com."
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "health_txt") {
+		t.Errorf("out-of-zone health_txt should be rejected, got %v", err)
+	}
+	cfg.DNS.HealthTxt = "_health.nms.ha.com."
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("in-zone health_txt should be accepted: %v", err)
+	}
+}
+
+func TestDNSTimeoutMustFitCycleBudget(t *testing.T) {
+	ok := Default()
+	ok.Site = "A"
+	ok.NodeIP = "192.168.1.88"
+	ok.DNS.Timeout = 2 * time.Second // 2s x 5 = 10s <= 13s
+	if err := ok.Validate(); err != nil && strings.Contains(err.Error(), "dns.timeout") {
+		t.Fatalf("default 2s timeout must be accepted: %v", err)
+	}
+	bad := Default()
+	bad.Site = "A"
+	bad.NodeIP = "192.168.1.88"
+	bad.DNS.Timeout = 5 * time.Second
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "dns.timeout") {
+		t.Fatalf("5s timeout should be rejected against 13s cycle budget, got %v", err)
+	}
+}

@@ -422,6 +422,10 @@ func (c *Config) Validate() error {
 			add("%s must be an absolute FQDN with trailing dot: %q", name, v)
 		}
 	}
+	if c.DNS.HealthTxt != "" && c.DNS.Zone != "" &&
+		!strings.HasSuffix(strings.ToLower(c.DNS.HealthTxt), strings.ToLower(c.DNS.Zone)) {
+		add("dns.health_txt (%q) must be inside dns.zone (%q); a record outside the zone returns NXDOMAIN/REFUSED and silently disables the second observation point", c.DNS.HealthTxt, c.DNS.Zone)
+	}
 	if c.DNS.RecordTTL == 0 {
 		add("dns.record_ttl must be > 0")
 	}
@@ -510,6 +514,18 @@ func (c *Config) Validate() error {
 	}
 	if c.NodeIP == "" || net.ParseIP(c.NodeIP) == nil {
 		add("node_ip must be a valid IP, got %q", c.NodeIP)
+	}
+
+	// Worst-case DNS calls inside one normal Cycle: read config, health write,
+	// lease read+apply, and the A update + read-back (the _health peer read
+	// only happens on all-down and is covered by the CycleTimeout itself).
+	// Each call may consume a full dns.timeout, so the total must fit inside
+	// CycleTimeout or the round gets cut and the watchdog may fire.
+	const maxCycleDNSCalls = 5
+	if c.DNS.Timeout > 0 && c.CycleTimeout() > 0 &&
+		c.DNS.Timeout*maxCycleDNSCalls > c.CycleTimeout() {
+		add("dns.timeout (%s) x %d worst-case DNS calls exceeds the per-cycle budget %s (= watchdog.seconds-2s); lower dns.timeout or raise watchdog.seconds",
+			c.DNS.Timeout, maxCycleDNSCalls, c.CycleTimeout())
 	}
 
 	if len(errs) > 0 {

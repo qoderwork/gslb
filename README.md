@@ -104,8 +104,9 @@ key file in production.
 
 ## DNS timeout and server failover
 
-`dns.timeout` (default `2s`) bounds one server's UDP-retry + TCP-fallback
-budget; the daemon and every CLI command share this single setting.
+`dns.timeout` (default `2s`) bounds the WHOLE logical operation (UDP retry +
+TCP fallback + failover, shared across servers); the daemon and every CLI
+command share this single setting.
 `dns.fallback_servers` is an optional ordered list of additional
 `host:port` servers:
 
@@ -115,6 +116,14 @@ budget; the daemon and every CLI command share this single setting.
   TSIG verification failure is returned immediately and is **not** re-sent to
   another server, so an answered/rejected UPDATE is never applied twice
   ambiguously.
+- `dns.timeout` bounds the WHOLE logical operation, not each server: with
+  several servers the remaining budget is shared (`remaining / servers left`),
+  so a black-holed primary cannot multiply worst-case latency by N and blow
+  past CycleTimeout.
+- The `2s` default follows from the default `watchdog.seconds=15`
+  (`CycleTimeout=13s`): a Cycle has up to 5 DNS calls in the worst case
+  (`timeout x 5 <= CycleTimeout`). `validate-config` checks this combination;
+  raising `dns.timeout` means raising `watchdog.seconds` too.
 - With `fallback_servers` empty/unset, behavior is unchanged (single server).
 
 ## Install on each VM

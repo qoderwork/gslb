@@ -307,20 +307,28 @@ const udpPayload = 1232
 // UDP retries. Any DNS response (any RCODE) and a TSIG verification failure
 // end the loop immediately for that server.
 //
-// When a server fails at the transport level (network error/timeout) and
-// another server is configured, the whole operation is retried against the
-// next one. A DNS response carrying an RCODE (e.g. SERVFAIL, prerequisite
-// failure) or a TSIG error is NOT failed over: that would risk re-sending an
-// acknowledged-but-lost UPDATE to a different authoritative server.
+// c.timeout bounds the WHOLE logical operation, not each server: with N
+// servers configured the budget is shared evenly (remaining time / remaining
+// servers), so a black-holed primary cannot multiply the worst-case latency
+// by N and blow past the caller's CycleTimeout. A response carrying an RCODE
+// (e.g. SERVFAIL, prerequisite failure) or a TSIG error is NOT failed over:
+// that would risk re-sending an acknowledged-but-lost UPDATE elsewhere.
 func (c *Client) roundTrip(ctx context.Context, build func() (*dns.Msg, string, error)) (*dns.Msg, error) {
+	total, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
 	var lastErr error
 	for idx, srv := range c.servers {
-		if idx > 0 && ctx.Err() != nil {
-			// Do not spend another full server budget once the caller's
-			// deadline is already done.
-			return nil, ctx.Err()
+		if total.Err() != nil {
+			return nil, total.Err()
 		}
-		r, err := c.roundTripOne(ctx, srv, build)
+		remain := time.Until(deadlineOf(total))
+		left := len(c.servers) - idx
+		budget := remain / time.Duration(left)
+		if budget <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		r, err := c.roundTripOne(total, srv, budget, build)
 		if err == nil {
 			return r, nil
 		}
@@ -333,6 +341,14 @@ func (c *Client) roundTrip(ctx context.Context, build func() (*dns.Msg, string, 
 		lastErr = context.DeadlineExceeded
 	}
 	return nil, lastErr
+}
+
+func deadlineOf(ctx context.Context) time.Time {
+	d, ok := ctx.Deadline()
+	if !ok {
+		return time.Now().Add(time.Hour)
+	}
+	return d
 }
 
 // isNetworkFailoverError reports whether err represents a transport-level
@@ -351,9 +367,9 @@ func isNetworkFailoverError(err error) bool {
 }
 
 // roundTripOne runs the UDP-retry/TCP-fallback exchange against one server
-// within a single c.timeout budget.
-func (c *Client) roundTripOne(ctx context.Context, server string, build func() (*dns.Msg, string, error)) (*dns.Msg, error) {
-	total, cancel := context.WithTimeout(ctx, c.timeout)
+// within the caller-supplied budget (total is the operation-wide context).
+func (c *Client) roundTripOne(parent context.Context, server string, budget time.Duration, build func() (*dns.Msg, string, error)) (*dns.Msg, error) {
+	total, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
 
 	attempts := c.attempts

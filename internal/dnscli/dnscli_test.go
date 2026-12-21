@@ -408,3 +408,28 @@ func TestIsNetworkFailoverError(t *testing.T) {
 		})
 	}
 }
+
+// TestFailoverSharesTotalBudget: c.timeout bounds the whole operation, not
+// each server. A black-holed primary must not add a second full timeout on
+// top of the fallback attempt.
+func TestFailoverSharesTotalBudget(t *testing.T) {
+	dead := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	dead.DropNext(1_000_000)
+	good := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	good.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
+
+	c := newFailoverTestClient(t, []string{dead.Addr, good.Addr}, 600*time.Millisecond)
+	start := time.Now()
+	res, err := c.QueryTXT(context.Background(), "_config.nms.ha.com.")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("QueryTXT: %v", err)
+	}
+	if len(res.Strings) != 1 {
+		t.Fatalf("unexpected TXT: %v", res.Strings)
+	}
+	// Allow scheduling slack; two full 600ms budgets would be ~1.2s.
+	if elapsed > 900*time.Millisecond {
+		t.Errorf("elapsed = %s, want <= ~600ms (shared total budget)", elapsed)
+	}
+}

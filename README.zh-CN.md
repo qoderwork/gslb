@@ -99,14 +99,16 @@ key 文件。
 
 ## DNS 超时与服务器 failover
 
-`dns.timeout`（默认 `2s`）限定单台服务器的 UDP 重试 + TCP 回退总预算，守护进程
-与所有 CLI 子命令共用这一配置。`dns.fallback_servers` 是可选的附加 `host:port`
+`dns.timeout`（默认 `2s`）限定**整次逻辑操作**（UDP 重试 + TCP 回退 + fallback
+共享）的总预算，守护进程与所有 CLI 子命令共用这一配置。`dns.fallback_servers` 是可选的附加 `host:port`
 服务器有序列表：
 
 - 仅当对主服务器（或前一个 fallback）发生传输级故障（超时/网络错误）时才切换；
 - 收到带任意 RCODE 的 DNS 应答（包括 `SERVFAIL`/`REFUSED`）或 TSIG 校验失败时
   立即返回，**不**向其他服务器重发，避免已应答/被拒绝的 UPDATE 在另一台上被
   语义不明地重复执行；
+- `dns.timeout` 是**整次逻辑操作**的总预算（不是单台服务器）：有多台服务器时按剩余时间/剩余服务器数均分，避免主服务器黑洞把最坏耗时放大 N 倍、拖过 CycleTimeout；
+- 默认 `2s` 是按默认 `watchdog.seconds=15`（`CycleTimeout=13s`）推出来的：一次 Cycle 最坏有 5 次 DNS 调用（`timeout × 5 ≤ CycleTimeout`），`validate-config` 会在启动时校验这个组合；调大 `dns.timeout` 需同步调大 `watchdog.seconds`；
 - `fallback_servers` 留空时行为与之前完全一致（单服务器）。
 
 ## 每台 VM 安装
