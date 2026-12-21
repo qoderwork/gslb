@@ -68,6 +68,11 @@ bind-integration:
 	@echo "== real BIND integration =="
 	bash scripts/realbind-ci.sh
 
+## soak: chaos + repeated-cycle soak (in-process DNS faults, no Docker)
+soak:
+	@echo "== chaos/soak =="
+	bash scripts/soak-ci.sh $(SOAK_CYCLES)
+
 ## vuln: call-chain-aware vulnerability scan
 vuln:
 	@echo "== govulncheck $(GOVULNCHECK_VERSION) =="

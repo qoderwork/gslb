@@ -41,9 +41,91 @@ type Options struct {
 	CreateUser bool
 }
 
+// sysOps abstracts the host operations Install/Uninstall perform, so tests
+// can drive them against a fake systemctl/userdb/temp paths. A nil field
+// falls back to the real host behaviour.
+type sysOps struct {
+	// systemctl runs `systemctl <args...>`; returns combined output.
+	systemctl func(args ...string) ([]byte, error)
+	// userExists reports whether a local user exists.
+	userExists func(user string) bool
+	// createUser creates the system user (only called when CreateUser).
+	createUser func(user string) error
+	// geteuid returns the effective uid (root check).
+	geteuid func() int
+	// stateFile is the install state JSON path.
+	stateFile string
+	// unitDir is the systemd unit directory (usually /etc/systemd/system).
+	unitDir string
+	// systemdAvailable reports whether systemd is running on this host.
+	systemdAvailable func() bool
+}
+
+func (s *sysOps) ctl(args ...string) ([]byte, error) {
+	if s.systemctl != nil {
+		return s.systemctl(args...)
+	}
+	return exec.Command("systemctl", args...).CombinedOutput()
+}
+
+func (s *sysOps) hasUser(user string) bool {
+	if s.userExists != nil {
+		return s.userExists(user)
+	}
+	return exec.Command("id", user).Run() == nil
+}
+
+func (s *sysOps) addUser(user string) error {
+	if s.createUser != nil {
+		return s.createUser(user)
+	}
+	cmd := exec.Command("useradd", "--system", "--home-dir", "/var/lib/gslb", "--shell", "/sbin/nologin", user)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("create user %q: %w (%s)", user, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (s *sysOps) euid() int {
+	if s.geteuid != nil {
+		return s.geteuid()
+	}
+	return os.Geteuid()
+}
+
+func (s *sysOps) statePath() string {
+	if s.stateFile != "" {
+		return s.stateFile
+	}
+	return stateFile
+}
+
+func (s *sysOps) unitPath(unitName string) string {
+	dir := s.unitDir
+	if dir == "" {
+		dir = "/etc/systemd/system"
+	}
+	return filepath.Join(dir, unitName)
+}
+
+func (s *sysOps) systemdReady() bool {
+	if s.systemdAvailable != nil {
+		return s.systemdAvailable()
+	}
+	if _, err := os.Stat("/run/systemd/system"); err != nil {
+		_, err2 := exec.LookPath("systemctl")
+		return err2 == nil
+	}
+	return true
+}
+
+func defaultOps() *sysOps { return &sysOps{} }
+
 // CheckRoot returns an error if not running as root.
-func CheckRoot() error {
-	if os.Geteuid() != 0 {
+func CheckRoot() error { return checkRoot(defaultOps()) }
+
+func checkRoot(ops *sysOps) error {
+	if ops.euid() != 0 {
 		self, err := os.Executable()
 		if err != nil || self == "" {
 			self = "gslb"
@@ -55,7 +137,11 @@ func CheckRoot() error {
 
 // Install performs a full installation with rollback on failure.
 func Install(cfg *config.Config, opt Options, stdout io.Writer) error {
-	if err := CheckRoot(); err != nil {
+	return installWith(defaultOps(), cfg, opt, stdout)
+}
+
+func installWith(ops *sysOps, cfg *config.Config, opt Options, stdout io.Writer) error {
+	if err := checkRoot(ops); err != nil {
 		return err
 	}
 	if opt.User != "" {
@@ -67,11 +153,16 @@ func Install(cfg *config.Config, opt Options, stdout io.Writer) error {
 	if cfg.Service.User == "" {
 		return errors.New("service.user must not be empty")
 	}
-	if err := validateSystemd(); err != nil {
-		return err
+	if !ops.systemdReady() {
+		return errors.New("systemd is not available on this host")
 	}
-	if err := checkUser(cfg.Service.User, opt.CreateUser); err != nil {
-		return err
+	if !ops.hasUser(cfg.Service.User) {
+		if !opt.CreateUser {
+			return fmt.Errorf("user %q does not exist; create it first, e.g.:\n  sudo useradd --system --home-dir /var/lib/gslb --shell /sbin/nologin %s", cfg.Service.User, cfg.Service.User)
+		}
+		if err := ops.addUser(cfg.Service.User); err != nil {
+			return err
+		}
 	}
 
 	srcBinary := filepath.Join(opt.BaseDir, "gslb")
@@ -82,7 +173,7 @@ func Install(cfg *config.Config, opt Options, stdout io.Writer) error {
 		return fmt.Errorf("source binary not found: %s (use --source-dir)", srcBinary)
 	}
 
-	unitPath := filepath.Join("/etc/systemd/system", cfg.Service.UnitName)
+	unitPath := ops.unitPath(cfg.Service.UnitName)
 	unitData, err := RenderUnit(cfg)
 	if err != nil {
 		return err
@@ -102,7 +193,7 @@ func Install(cfg *config.Config, opt Options, stdout io.Writer) error {
 	rollback := &rollbackPlan{}
 	defer func() {
 		if rollback.failed {
-			rollback.run(stdout)
+			rollback.run(ops, stdout)
 		}
 	}()
 
@@ -184,36 +275,41 @@ func Install(cfg *config.Config, opt Options, stdout io.Writer) error {
 	} else {
 		rollback.addRemove(unitPath)
 	}
+	if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
+		rollback.failed = true
+		return fmt.Errorf("create unit dir: %w", err)
+	}
 	if err := os.WriteFile(unitPath, unitData, 0o644); err != nil {
 		rollback.failed = true
 		return fmt.Errorf("write unit: %w", err)
 	}
 
 	// 5. state file
-	if err := os.MkdirAll(filepath.Dir(stateFile), 0o755); err != nil {
+	statePath := ops.statePath()
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
 		rollback.failed = true
 		return err
 	}
 	stateData, _ := json.MarshalIndent(state, "", "  ")
-	if err := os.WriteFile(stateFile, append(stateData, '\n'), 0o600); err != nil {
+	if err := os.WriteFile(statePath, append(stateData, '\n'), 0o600); err != nil {
 		rollback.failed = true
 		return fmt.Errorf("write state file: %w", err)
 	}
-	rollback.addRemove(stateFile)
+	rollback.addRemove(statePath)
 
 	// 6. systemctl
-	if err := runSystemctl(stdout, "daemon-reload"); err != nil {
+	if err := ops.runCtl(stdout, "daemon-reload"); err != nil {
 		rollback.failed = true
 		return err
 	}
 	if !opt.NoEnable {
-		if err := runSystemctl(stdout, "enable", state.UnitName); err != nil {
+		if err := ops.runCtl(stdout, "enable", state.UnitName); err != nil {
 			rollback.failed = true
 			return err
 		}
 	}
 	if !opt.NoStart {
-		if err := runSystemctl(stdout, "start", state.UnitName); err != nil {
+		if err := ops.runCtl(stdout, "start", state.UnitName); err != nil {
 			rollback.failed = true
 			return err
 		}
@@ -228,27 +324,31 @@ func Install(cfg *config.Config, opt Options, stdout io.Writer) error {
 
 // Uninstall stops/disables the service and removes installed files.
 func Uninstall(opt Options, stdout io.Writer, purge bool) error {
-	if err := CheckRoot(); err != nil {
+	return uninstallWith(defaultOps(), opt, stdout, purge)
+}
+
+func uninstallWith(ops *sysOps, opt Options, stdout io.Writer, purge bool) error {
+	if err := checkRoot(ops); err != nil {
 		return err
 	}
-	state, err := readState()
+	state, err := readStateAt(ops.statePath())
 	if err != nil {
 		return err
 	}
 	if opt.User != "" && state.User != opt.User {
 		return fmt.Errorf("installed user is %q, got -u %q; refusing", state.User, opt.User)
 	}
-	unitPath := filepath.Join("/etc/systemd/system", state.UnitName)
+	unitPath := ops.unitPath(state.UnitName)
 
-	_ = runSystemctl(stdout, "stop", state.UnitName)
-	_ = runSystemctl(stdout, "disable", state.UnitName)
+	_ = ops.runCtl(stdout, "stop", state.UnitName)
+	_ = ops.runCtl(stdout, "disable", state.UnitName)
 	if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove unit: %w", err)
 	}
-	if err := runSystemctl(stdout, "daemon-reload"); err != nil {
+	if err := ops.runCtl(stdout, "daemon-reload"); err != nil {
 		return err
 	}
-	_ = os.Remove(stateFile)
+	_ = os.Remove(ops.statePath())
 
 	if purge {
 		for _, p := range []string{state.BinaryPath, state.ConfigPath} {
@@ -286,8 +386,8 @@ func newConfigData(cfg *config.Config, opt Options) ([]byte, error) {
 	return []byte(buf.String()), nil
 }
 
-func readState() (*InstallState, error) {
-	b, err := os.ReadFile(stateFile)
+func readStateAt(path string) (*InstallState, error) {
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read install state: %w (is gslb installed?)", err)
 	}
@@ -296,29 +396,6 @@ func readState() (*InstallState, error) {
 		return nil, fmt.Errorf("parse install state: %w", err)
 	}
 	return &s, nil
-}
-
-func validateSystemd() error {
-	if _, err := os.Stat("/run/systemd/system"); err != nil {
-		if _, err2 := exec.LookPath("systemctl"); err2 != nil {
-			return errors.New("systemd is not available on this host")
-		}
-	}
-	return nil
-}
-
-func checkUser(user string, create bool) error {
-	if exec.Command("id", user).Run() == nil {
-		return nil
-	}
-	if !create {
-		return fmt.Errorf("user %q does not exist; create it first, e.g.:\n  sudo useradd --system --home-dir /var/lib/gslb --shell /sbin/nologin %s", user, user)
-	}
-	cmd := exec.Command("useradd", "--system", "--home-dir", "/var/lib/gslb", "--shell", "/sbin/nologin", user)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("create user %q: %w (%s)", user, err, strings.TrimSpace(string(out)))
-	}
-	return nil
 }
 
 func chownTo(path, user, group string, mode os.FileMode) error {
@@ -362,8 +439,8 @@ func copyFile(src, dst string, mode os.FileMode) error {
 	return out.Close()
 }
 
-func runSystemctl(w io.Writer, args ...string) error {
-	out, err := exec.Command("systemctl", args...).CombinedOutput()
+func (s *sysOps) runCtl(w io.Writer, args ...string) error {
+	out, err := s.ctl(args...)
 	if len(out) > 0 {
 		_, _ = fmt.Fprintf(w, "[systemctl] %s\n", strings.TrimSpace(string(out)))
 	}
@@ -396,10 +473,10 @@ func (r *rollbackPlan) addRemove(path string) {
 	r.actions = append(r.actions, func() { _ = os.Remove(path) })
 }
 
-func (r *rollbackPlan) run(w io.Writer) {
+func (r *rollbackPlan) run(ops *sysOps, w io.Writer) {
 	_, _ = fmt.Fprintln(w, "[ERROR] Install failed; rolling back...")
 	for i := len(r.actions) - 1; i >= 0; i-- {
 		r.actions[i]()
 	}
-	_ = runSystemctl(w, "daemon-reload")
+	_, _ = ops.ctl("daemon-reload")
 }

@@ -15,6 +15,9 @@ const unitTemplate = `[Unit]
 Description=DNS Failover Agent (gslb)
 After=network-online.target
 Wants=network-online.target
+# Bound crash-looping restarts: 5 starts within 60s stops trying.
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -33,6 +36,9 @@ NotifyAccess=main
 LimitCORE=infinity
 MemoryMax=128M
 TasksMax=64
+# Go's soft memory limit: keep the GC well inside MemoryMax so the kernel
+# OOM killer never has to kill the agent.
+Environment=GOMEMLIMIT=96MiB
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=gslb
@@ -40,6 +46,23 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+PrivateDevices=yes
+DevicePolicy=closed
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
 ReadWritePaths={{.WorkDir}} {{.LogDir}}
 ReadOnlyPaths={{.KeyFile}}
 

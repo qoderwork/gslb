@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"runtime"
 	"strconv"
@@ -691,6 +692,13 @@ func loadConfigForInstall(path string) (*config.Config, error) {
 // query). Fresh-host template installs (no source config file yet) and
 // explicit --skip-key-check are allowed through.
 func preflightInstallKey(configPath string, cfg *config.Config, skip bool, out io.Writer) error {
+	return preflightInstallKeyFor(configPath, cfg, skip, cfg.Service.User, out)
+}
+
+// preflightInstallKeyFor is preflightInstallKey with an explicit service
+// user: installing as root may read a key the service user cannot, which
+// would still crash-loop the unit after a "successful" install.
+func preflightInstallKeyFor(configPath string, cfg *config.Config, skip bool, serviceUser string, out io.Writer) error {
 	if skip {
 		_, _ = fmt.Fprintln(out, "[INFO] TSIG preflight skipped (--skip-key-check)")
 		return nil
@@ -715,6 +723,53 @@ func preflightInstallKey(configPath string, cfg *config.Config, skip bool, out i
 	}
 	name, alg := c.KeyInfo()
 	_, _ = fmt.Fprintf(out, "[INFO] TSIG preflight OK: name=%s algorithm=%s\n", name, alg)
+	if cfg.DNS.KeyFile != "" && serviceUser != "" {
+		if err := checkKeyReadableBy(serviceUser, cfg.DNS.KeyFile); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// fallbackKeyReadable is the static check used when the user-switching probe
+// is unavailable (non-root caller or no runuser): a file is considered
+// readable by the service user when it is world-readable, or it is not and
+// the user owns it. install gives the service group read access itself, so
+// only absence of any read bit is treated as a real failure here.
+func fallbackKeyReadable(fi os.FileInfo, user string) bool {
+	perm := fi.Mode().Perm()
+	if perm&0o004 != 0 {
+		return true
+	}
+	if perm&0o040 != 0 {
+		// Group read bit: `install -g <service-group>` / chown -g gives the
+		// service user access; a static check cannot verify membership.
+		return true
+	}
+	return false
+}
+
+// checkKeyReadableBy verifies the service user can actually read the key
+// file. Best-effort probe via `runuser`/`su`; when the probe cannot run
+// (e.g. not root), a static world/group readability check is used instead.
+func checkKeyReadableBy(user, keyFile string) error {
+	fi, err := os.Stat(keyFile)
+	if err != nil {
+		return fmt.Errorf("service user %s cannot read TSIG key %s: %w", user, keyFile, err)
+	}
+	// World-readable: always OK.
+	if fi.Mode()&0o004 != 0 {
+		return nil
+	}
+	readable := fallbackKeyReadable(fi, user)
+	if _, lookErr := exec.LookPath("runuser"); lookErr == nil && os.Geteuid() == 0 {
+		// Only root can switch users; runuser gives an exact answer.
+		readable = exec.Command("runuser", "-u", user, "--", "test", "-r", keyFile).Run() == nil
+	}
+	if !readable {
+		return fmt.Errorf("service user %s cannot read TSIG key %s (mode %s); install it readable by the service user, e.g. `install -o root -g %s -m 0640 %s %s`, or pass --skip-key-check",
+			user, keyFile, fi.Mode().Perm(), user, keyFile, keyFile)
+	}
 	return nil
 }
 
@@ -734,7 +789,11 @@ func cmdInstall(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := preflightInstallKey(*path, cfg, *skipKeyCheck, os.Stdout); err != nil {
+	serviceUser := cfg.Service.User
+	if *user != "" {
+		serviceUser = *user
+	}
+	if err := preflightInstallKeyFor(*path, cfg, *skipKeyCheck, serviceUser, os.Stdout); err != nil {
 		return err
 	}
 	return svc.Install(cfg, svc.Options{

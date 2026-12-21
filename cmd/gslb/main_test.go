@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -428,5 +429,129 @@ dns:
 	}
 	if !strings.Contains(textOut, "WARN: clock skew with 192.168.21.99") {
 		t.Fatalf("text status missing clock skew warning:/n%s", textOut)
+	}
+}
+
+// TestCheckKeyReadableBy: install preflight must reject a key the service
+// user cannot read (root can read it, the unit's User= cannot).
+func TestCheckKeyReadableBy(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("non-root fallback test; root uses the runuser probe")
+	}
+	dir := t.TempDir()
+	key := filepath.Join(dir, "key")
+	if err := os.WriteFile(key, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Windows ignores chmod bits; the assertion only makes sense where the
+	// mode is really applied (Linux/macOS CI).
+	if os.Geteuid() != 0 && runtime.GOOS != "windows" {
+		if os.Chmod(key, 0o600) == nil {
+			if fi, _ := os.Stat(key); fi.Mode().Perm() == 0o600 {
+				if err := checkKeyReadableBy("gslb-no-such-user-xyz", key); err == nil {
+					t.Fatal("mode 0600 key must be reported unreadable by a non-owner service user")
+				}
+			}
+		}
+	}
+	if err := os.Chmod(key, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkKeyReadableBy("gslb-no-such-user-xyz", key); err != nil {
+		t.Fatalf("mode 0640 key should pass the fallback check: %v", err)
+	}
+	if err := os.Chmod(key, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkKeyReadableBy("gslb-no-such-user-xyz", key); err != nil {
+		t.Fatalf("world-readable key must pass: %v", err)
+	}
+	if err := checkKeyReadableBy("nobody", filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("missing key must be reported")
+	}
+}
+
+// TestSetConfigAndConfigShowContract: set-config writes backends/ttl/probe
+// with managed=1; config-show reads back the same values (shared config is
+// the single source of truth).
+func TestSetConfigAndConfigShowContract(t *testing.T) {
+	const secret = "dGVzdC1zZWNyZXQ="
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", secret)
+	cfgPath := filepath.Join(t.TempDir(), "gslb.yaml")
+	yaml := fmt.Sprintf(`site: LOCAL
+node_ip: 192.168.1.88
+dns:
+  server: %s
+  zone: nms.ha.com.
+  key_name: ha-dns-key.
+  key: %s
+`, srv.Addr, secret)
+	if err := os.WriteFile(cfgPath, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := captureStdout(t, func() error {
+		return cmdSetConfig([]string{"--config", cfgPath,
+			"--backends", "192.168.1.88@LOCAL,172.16.9.20@REMOTE",
+			"--ttl", "45", "--interval", "3", "--fail", "4", "--ok", "2",
+			"--probe", "https:/nginxHealth:1443"})
+	})
+	if err != nil {
+		t.Fatalf("set-config: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "config written") {
+		t.Fatalf("set-config output = %q", out)
+	}
+	show, err := captureStdout(t, func() error { return cmdConfigShow([]string{"--config", cfgPath}) })
+	if err != nil {
+		t.Fatalf("config-show: %v", err)
+	}
+	var doc struct {
+		SharedConfig []string      `json:"shared_config"`
+		Backends     []backendView `json:"backends"`
+		CurrentA     []string      `json:"current_a"`
+	}
+	if err := json.Unmarshal([]byte(show), &doc); err != nil {
+		t.Fatalf("config-show JSON: %v\n%s", err, show)
+	}
+	joined := strings.Join(doc.SharedConfig, " ")
+	for _, want := range []string{"ttl=45", "interval=3", "fail=4", "ok=2", "managed=1"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("shared config missing %q: %q", want, joined)
+		}
+	}
+	if len(doc.Backends) != 2 || doc.Backends[0].Site != "LOCAL" || doc.Backends[1].Site != "REMOTE" {
+		t.Errorf("backends = %+v", doc.Backends)
+	}
+
+	// Invalid backends must be refused before any DNS write.
+	if err := cmdSetConfig([]string{"--config", cfgPath, "--backends", "not-an-ip@A"}); err == nil ||
+		!strings.Contains(err.Error(), "invalid") {
+		t.Errorf("bad backends should be refused, got %v", err)
+	}
+}
+
+// TestCheckCommandOK: `gslb check` succeeds against a seeded shared config.
+func TestCheckCommandOK(t *testing.T) {
+	const secret = "dGVzdC1zZWNyZXQ="
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", secret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@LOCAL ttl=30 interval=2 fail=3 ok=2 managed=1")
+	cfgPath := filepath.Join(t.TempDir(), "gslb.yaml")
+	yaml := fmt.Sprintf(`site: LOCAL
+node_ip: 192.168.1.88
+dns:
+  server: %s
+  zone: nms.ha.com.
+  key_name: ha-dns-key.
+  key: %s
+`, srv.Addr, secret)
+	if err := os.WriteFile(cfgPath, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := captureStdout(t, func() error { return cmdCheck([]string{"--config", cfgPath}) })
+	if err != nil {
+		t.Fatalf("check: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "check OK") || !strings.Contains(out, "node=192.168.1.88@LOCAL") {
+		t.Errorf("check output = %q", out)
 	}
 }

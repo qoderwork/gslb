@@ -119,6 +119,11 @@ func (s *TestServer) SetTruncateUDP(on bool) {
 func (s *TestServer) SetFailQuery(name string, rcode uint16) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if rcode == 0 {
+		// 0 (RcodeSuccess) clears a previously injected failure.
+		delete(s.failQuery, ensureDot(name))
+		return
+	}
 	s.failQuery[ensureDot(name)] = rcode
 }
 
