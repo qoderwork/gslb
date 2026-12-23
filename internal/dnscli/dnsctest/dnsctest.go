@@ -55,6 +55,9 @@ type TestServer struct {
 	truncateUDP bool
 	tcpAddr     string
 
+	// applyThenDrop makes the next n UPDATEs be applied but the response be
+	// thrown away (simulates "server processed the write, reply lost").
+	applyThenDrop int
 	// failQuery maps an FQDN to the RCODE returned for its read queries
 	// (TXT/A), so tests can exercise DNS read-error fail-safe paths.
 	failQuery map[string]uint16
@@ -191,6 +194,15 @@ func (s *TestServer) DropNext(n int) {
 	s.dropNext = n
 }
 
+// ApplyUpdateThenDrop applies the next n UPDATE requests but sends no reply
+// (the write lands, the response is lost). Used to reproduce an orphaned
+// _health RR from an uncertain UPDATE outcome.
+func (s *TestServer) ApplyUpdateThenDrop(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applyThenDrop = n
+}
+
 func (s *TestServer) serve(pc net.PacketConn) {
 	buf := make([]byte, 4096)
 	for {
@@ -209,8 +221,16 @@ func (s *TestServer) serve(pc net.PacketConn) {
 			s.mu.Unlock()
 			continue // dropped on purpose
 		}
+		applyDrop := false
+		if s.applyThenDrop > 0 && msg.Opcode == dns.OpcodeUpdate {
+			s.applyThenDrop--
+			applyDrop = true
+		}
 		s.mu.Unlock()
 		resp := s.handle(msg)
+		if applyDrop {
+			continue // write applied, reply lost
+		}
 		s.mu.Lock()
 		trunc := s.truncateUDP
 		s.mu.Unlock()
@@ -258,8 +278,17 @@ func (s *TestServer) serveTCP(ln net.Listener) {
 			}
 			s.mu.Lock()
 			s.requests++
+			applyDrop := false
+			if s.applyThenDrop > 0 && msg.Opcode == dns.OpcodeUpdate {
+				s.applyThenDrop--
+				applyDrop = true
+			}
 			s.mu.Unlock()
 			resp := s.handle(msg)
+			if applyDrop {
+				// write applied, reply withheld; close the connection
+				return
+			}
 			if err := resp.Pack(); err != nil {
 				return
 			}

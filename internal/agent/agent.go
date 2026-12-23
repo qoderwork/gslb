@@ -72,7 +72,7 @@ type Agent struct {
 	cycleEvents *cycleEventSink
 	lastCycle   *CycleResult
 
-	// lastHealthGC throttles leader-side deletion of stale peer _health RRs.
+	// lastHealthGC throttles leader-side deletion of stale _health RRs (any node).
 	lastHealthGC time.Time
 
 	// metrics collects per-cycle gauges/counters exposed on /metrics.
@@ -746,6 +746,11 @@ func (a *Agent) writeHealthTXT(ctx context.Context, pr probe.Result) {
 	}
 	if err := a.dns.Apply(ctx, up); err != nil {
 		a.log.Debug("agent: write health TXT failed", "err", err)
+		// The outcome is unknown: the UPDATE may have reached the server
+		// (so a new RR exists that healthLastRec does not track) even though
+		// the response was lost. Ask for a full own-RR reconcile on the next
+		// successful round so an orphaned record cannot linger until restart.
+		a.healthReconciled = false
 		return // keep healthLastRec: next round retries deleting the old RR
 	}
 	a.healthLastRec = rec
@@ -880,10 +885,11 @@ func (a *Agent) peersHealthy(ctx context.Context) ([]string, error) {
 // healthGCInterval throttles leader-side scans/deletes of stale _health RRs.
 const healthGCInterval = 10 * time.Minute
 
-// gcHealthRecords deletes peer _health RRs older than
-// dns.health_gc_retention (symmetric window). It is best-effort, throttled to
-// one scan per healthGCInterval, and never touches this node's own RR (whose
-// lifecycle is owned by writeHealthTXT).
+// gcHealthRecords deletes _health RRs older than dns.health_gc_retention
+// (symmetric window). It is best-effort and throttled to one scan per
+// healthGCInterval. Stale RRs of EVERY node (including this leader's own
+// earlier records) are eligible: a record which is the leader's current one
+// is always fresh and is skipped by the Fresh check.
 func (a *Agent) gcHealthRecords(ctx context.Context) {
 	retention := a.cfg.DNS.HealthGCRetention
 	if retention <= 0 || a.cfg.DNS.HealthTxt == "" {
@@ -910,8 +916,8 @@ func (a *Agent) gcHealthRecords(ctx context.Context) {
 			continue // never delete a line we cannot parse
 		}
 		r := recs[0]
-		if r.Node == a.cfg.NodeIP || r.Fresh {
-			continue
+		if r.Fresh {
+			continue // fresh includes this node's current record
 		}
 		deleteRRs = append(deleteRRs, a.healthRR(raw))
 		nodes = append(nodes, r.Node)
@@ -924,7 +930,7 @@ func (a *Agent) gcHealthRecords(ctx context.Context) {
 		a.log.Debug("agent: health GC delete failed; retried at next GC scan", "err", err)
 		return
 	}
-	a.log.Info("agent: purged stale peer health records",
+	a.log.Info("agent: purged stale health records",
 		"event", "health_gc", "nodes", nodes, "count", len(nodes),
 		"retention", retention.String())
 }
@@ -1118,7 +1124,7 @@ func (a *Agent) Cycle(ctx context.Context, heartbeat ...func()) (retErr error) {
 		return fmt.Errorf("agent: owner but no lease text (inconsistent state)")
 	}
 
-	// Leader-side GC of long-retired peers' _health RRs. Best-effort and
+	// Leader-side GC of stale _health RRs (any node, incl. own orphans). Best-effort and
 	// throttled; never blocks or fails the reconciliation round.
 	a.gcHealthRecords(ctx)
 

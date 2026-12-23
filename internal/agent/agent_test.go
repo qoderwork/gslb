@@ -1014,14 +1014,18 @@ func TestDeleteHealthRecords(t *testing.T) {
 // TestLeaderGCDeletesOnlyStalePeers exercises the automatic leader GC path:
 // it must remove stale peer RRs but never this node's own fresh RR, fresh
 // peers, or unparseable lines, and must emit event=health_gc.
+// TestLeaderGCDeletesOnlyStalePeers exercises the automatic leader GC path:
+// it must remove stale RRs (peer AND this node's own orphaned old record),
+// preserve fresh records and unparseable lines, and emit event=health_gc.
 func TestLeaderGCDeletesOnlyStalePeers(t *testing.T) {
 	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
 	now := time.Now()
 	ownFresh := "node=192.168.1.88 " + fmt.Sprintf("%d", now.UnixMilli()) + " healthy=192.168.1.88 down="
+	ownStale := "node=192.168.1.88 " + fmt.Sprintf("%d", now.Add(-2*time.Hour).UnixMilli()) + " healthy=192.168.1.88 down="
 	stalePeer := "node=10.0.0.9 " + fmt.Sprintf("%d", now.Add(-2*time.Hour).UnixMilli()) + " healthy=10.0.0.9 down="
 	freshPeer := "node=10.0.0.10 " + fmt.Sprintf("%d", now.UnixMilli()) + " healthy=10.0.0.10 down="
 	garbage := "not-a-health-record"
-	srv.SeedTXT("_health.nms.ha.com.", ownFresh, stalePeer, freshPeer, garbage)
+	srv.SeedTXT("_health.nms.ha.com.", ownFresh, ownStale, stalePeer, freshPeer, garbage)
 
 	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
 	if err != nil {
@@ -1043,7 +1047,10 @@ func TestLeaderGCDeletesOnlyStalePeers(t *testing.T) {
 	if strings.Contains(joined, "node=10.0.0.9") {
 		t.Errorf("stale peer RR was not GC'd: %v", res.Strings)
 	}
-	for _, want := range []string{"node=192.168.1.88", "node=10.0.0.10", garbage} {
+	if strings.Contains(joined, ownStale) {
+		t.Errorf("stale own orphan RR was not GC'd: %v", res.Strings)
+	}
+	for _, want := range []string{ownFresh, "node=10.0.0.10", garbage} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("GC must preserve %q; remaining=%v", want, res.Strings)
 		}
@@ -1245,4 +1252,71 @@ drain:
 	a.reportCycleOutcome(errors.New("late 2"))
 	a.reportCycleOutcome(errors.New("late 3")) // threshold event, bus already closed
 	a.CloseEvents(time.Second)
+}
+
+// TestHealthTXTWriteFailureThenReconciles: when the _health UPDATE lands but
+// its response is lost, the node cannot know a new RR was written and that
+// RR becomes an untracked orphan (healthLastRec still points to the previous
+// one). The next successful round must run a full own-RR reconcile so exactly
+// one record for this node remains.
+func TestHealthTXTWriteFailureThenReconciles(t *testing.T) {
+	srv := dnsctest.StartTestServer(t, "ha-dns-key.", testSecret)
+	srv.SeedTXT("_config.nms.ha.com.", "backends=192.168.1.88@A ttl=30")
+	cfg := testConfig(srv.Addr)
+	cfg.DNS.HealthGCRetention = 0 // isolate own-RR reconcile from leader GC
+	log := quietLog()
+
+	// 1) One normal round: own record #1 is written and tracked.
+	cli, err := dnscli.NewWithSecret(srv.Addr, "ha-dns-key.", testSecret, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewWithClient(cfg, cli, log)
+	a.probe.SetCheckFn(func(context.Context, string, int, string, string) (bool, error) { return true, nil })
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle 1: %v", err)
+	}
+	countOwn := func(cli *dnscli.Client) []string {
+		t.Helper()
+		res, err := cli.QueryTXT(context.Background(), "_health.nms.ha.com.")
+		if err != nil {
+			t.Fatalf("query health: %v", err)
+		}
+		var own []string
+		for _, s := range res.Strings {
+			if strings.HasPrefix(s, "node=192.168.1.88 ") {
+				own = append(own, s)
+			}
+		}
+		return own
+	}
+	if got := countOwn(cli); len(got) != 1 {
+		t.Fatalf("after cycle 1 own records = %d (%v), want 1", len(got), got)
+	}
+
+	// 2) Next UPDATE applies server-side but the reply is lost (all retries
+	// time out): the write landed, healthLastRec still points to the old
+	// record, and writeHealthTXT is best-effort so the cycle itself succeeds.
+	// What matters: the agent re-arms own-RR reconciliation for the next round.
+	srv.ApplyUpdateThenDrop(100)
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle 2: %v", err)
+	}
+	if a.healthReconciled {
+		t.Fatal("healthReconciled must be reset after an uncertain _health write")
+	}
+	// Stop dropping replies: the following round should reconcile.
+	srv.ApplyUpdateThenDrop(0)
+
+	// 3) Next successful round reconciles all own leftovers (deletes every
+	// own RR it finds, then adds exactly one): the orphan cannot survive.
+	if err := a.Cycle(context.Background()); err != nil {
+		t.Fatalf("cycle 3: %v", err)
+	}
+	if got := countOwn(cli); len(got) != 1 {
+		t.Fatalf("after reconcile own records = %d (%v), want exactly 1", len(got), got)
+	}
+	if !a.healthReconciled {
+		t.Fatal("healthReconciled must be true again after a successful reconcile")
+	}
 }
