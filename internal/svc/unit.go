@@ -15,9 +15,9 @@ const unitTemplate = `[Unit]
 Description=DNS Failover Agent (gslb)
 After=network-online.target
 Wants=network-online.target
-# Bound crash-looping restarts: 5 starts within 60s stops trying.
-StartLimitIntervalSec=60
-StartLimitBurst=5
+# Never give up: transient host faults (disk full, DNS flap, network down)
+# must self-heal. RestartSec caps the retry rate at one every 5s.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

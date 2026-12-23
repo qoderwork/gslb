@@ -11,6 +11,10 @@
   metrics HTTP 服务器补齐 Read/Write/Idle 超时与 `MaxHeaderBytes`。
 - `site` 标签增加 `^[A-Za-z0-9_.-]{1,16}$` 校验。
 
+### Changed
+- systemd unit 重启策略改为永不放弃：`StartLimitIntervalSec=0`（原先 60s 内 5 次即熔断）。
+  瞬时环境故障（磁盘满/DNS 抖动/网络未就绪）恢复后可自愈；重试频率仍由 `RestartSec=5s` 限制。
+
 ### Added
 - `gslb check` / `gslb status` 对 `_health` 时间戳偏差 >30s 的对端输出时钟偏差 WARN；
   `status --json` 增加 `health.clock_skew`。
@@ -19,8 +23,7 @@
 - `run`/`once` 退出前 `CloseEvents(3s)` 限时 flush。
 - `gslb install` 离线 TSIG 预检与 service 用户 key 可读性检查（`--skip-key-check` 逃生门）。
 - systemd 沙箱收紧：`SystemCallFilter=@system-service`、`RestrictAddressFamilies`、
-  `CapabilityBoundingSet=`、`PrivateDevices`、`ProtectKernel*`、`GOMEMLIMIT=96MiB`、
-  `StartLimitIntervalSec/Burst` 等。
+  `CapabilityBoundingSet=`、`PrivateDevices`、`ProtectKernel*`、`GOMEMLIMIT=96MiB` 等。
 - `scripts/bind-setup.sh` 将已存在/新建的 TSIG key 统一为容器 bind 用户 `0640`。
 - 真实 BIND 集成 CI（`bind-integration` job）、`scripts/package.sh` 发布物。
 - README：NTP/chrony 前置条件、`gslb once` 并发提示、TSIG 密钥轮换（维护窗口）runbook。

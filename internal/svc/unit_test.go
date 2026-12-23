@@ -37,8 +37,7 @@ func TestRenderUnit(t *testing.T) {
 		"SystemCallFilter=@system-service",
 		"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK",
 		"CapabilityBoundingSet=",
-		"StartLimitIntervalSec=60",
-		"StartLimitBurst=5",
+		"StartLimitIntervalSec=0",
 		"WantedBy=multi-user.target",
 	} {
 		if !strings.Contains(s, want) {
